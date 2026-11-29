@@ -634,19 +634,33 @@ fn writeBlobWithPatches(
 
     // scan oldest first so patches are already in application order
     var parent_patch_id_maybe: ?hash.HashInt(repo_opts.hash) = null;
+    var parent_commit = nothing;
     for (snapshots.source, 0..) |snapshot, i| {
-        // get this file's patch id from each snapshot
-        const patch_id_maybe = blk: {
-            const patch_id_cursor = (try snapshot.readPath(void, &.{
-                .{ .hash_map_get = .{ .value = path_hash } },
-                .{ .array_list_get = @backingInt(patch.FileField.patch) },
-            })) orelse break :blk null;
+        // the commit that last changed the path tells a change at this
+        // snapshot from one inherited with the rest of the entry
+        var commit = nothing;
+        var moved = false;
+        var patch_id_maybe: ?hash.HashInt(repo_opts.hash) = null;
+        if (try snapshot.readPath(void, &.{.{ .hash_map_get = .{ .value = path_hash } }})) |entry| {
+            const fields = try rp.Repo(.xit, repo_opts).DB.ArrayList(.read_only).init(entry);
+            if (try fields.getCursor(@backingInt(patch.FileField.commit))) |cursor| {
+                if ((try cursor.slot()).tag != .none and (try cursor.readBytes(&commit)).len != commit.len) return error.InvalidCommitId;
+            }
+            if (try fields.getCursor(@backingInt(patch.FileField.renamed_from))) |cursor| moved = (try cursor.slot()).tag != .none;
             // a path that has only been binary has no patch
-            if ((try patch_id_cursor.slot()).tag == .none) break :blk null;
-            var patch_id_bytes: [hash.byteLen(repo_opts.hash)]u8 = undefined;
-            _ = try patch_id_cursor.readBytes(&patch_id_bytes);
-            break :blk hash.bytesToInt(repo_opts.hash, &patch_id_bytes);
-        };
+            if (try fields.getCursor(@backingInt(patch.FileField.patch))) |cursor| {
+                if ((try cursor.slot()).tag != .none) {
+                    var patch_id_bytes: [hash.byteLen(repo_opts.hash)]u8 = undefined;
+                    if ((try cursor.readBytes(&patch_id_bytes)).len != patch_id_bytes.len) return error.InvalidPatchId;
+                    patch_id_maybe = hash.bytesToInt(repo_opts.hash, &patch_id_bytes);
+                }
+            }
+        }
+        // a path moved here after the base continues the other path's history.
+        // its patches skip part of that history, and conflict detection assumes
+        // the source's edits include the base's, so diff3 handles it.
+        if (i > 0 and moved and !std.mem.eql(u8, &commit, &parent_commit)) return null;
+        parent_commit = commit;
 
         // skip the base's own patch
         if (patch_id_maybe) |patch_id| {

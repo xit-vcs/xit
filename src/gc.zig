@@ -164,7 +164,7 @@ fn findLivePatches(
                         const patch_cursor = try fields.getCursor(@backingInt(patch.FileField.patch)) orelse continue;
                         if ((try patch_cursor.slot()).tag == .none) continue;
                         var id: [hash.byteLen(repo_opts.hash)]u8 = undefined;
-                        _ = try patch_cursor.readBytes(&id);
+                        if ((try patch_cursor.readBytes(&id)).len != id.len) return error.InvalidPatchId;
                         const patch_id = hash.bytesToInt(repo_opts.hash, &id);
                         if (try patches.getSlot(patch_id) != null) continue;
                         try patches.put(patch_id, .{ .uint = 1 });

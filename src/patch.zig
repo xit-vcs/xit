@@ -811,6 +811,9 @@ pub fn File(comptime opts: rp.RepoOpts(.xit)) type {
         const pair_size = hash.byteLen(opts.hash) + 8;
         const max_ordinal = std.math.maxInt(u64);
         const stride: u64 = 1 << 32;
+        // larger line counts would overflow the ordinal arithmetic. real edits
+        // stay far below it, so only corrupt data gets here.
+        const max_text_count = std.math.maxInt(u31);
         pub const Gap = struct { start: []const u8 = "", end: ?[]const u8 = null, deps: []const Id = &.{} };
         // a stored blob of entries: the index of its first entry, its bytes for a
         // save to compare against, and once the lines are known, the position
@@ -924,8 +927,11 @@ pub fn File(comptime opts: rp.RepoOpts(.xit)) type {
                 const prefix_len = try reader.takeInt(u32, .big);
                 if (prefix_len % pair_size != 0 or prefix_len > reader.bufferedLen()) return error.InvalidLineList;
                 const prefix = try reader.take(prefix_len);
+                if (text_count > max_text_count) return error.InvalidLineList;
                 if (text_count > 0 and (hi <= lo or hi - lo - 1 < text_count)) return error.InvalidLineList;
                 if (text_count == 0 and (lo != 0 or hi != 0 or prefix.len != 0)) return error.InvalidLineList;
+                // a one-line replacement's prefix is its position
+                if (removed_count == 1 and text_count == 1 and prefix.len == 0) return error.InvalidLineList;
                 return .{
                     .entry = .{ .id = id, .stored = .{ .removed_count = removed_count, .text_count = text_count, .where = .{ .prefix = prefix, .lo = lo, .hi = hi } }, .loaded = true },
                     .commit = commit,
@@ -1350,9 +1356,12 @@ pub fn File(comptime opts: rp.RepoOpts(.xit)) type {
             if (hash.byteLen(opts.hash) > reader.size -| reader.logicalPos()) return error.InvalidEdit;
             try reader.seekTo(reader.logicalPos() + hash.byteLen(opts.hash));
             const header_end = reader.logicalPos();
+            if (text_count > max_text_count) return error.InvalidEdit;
             if (removed_count > 0 and text_count > 0) {
                 const size = try reader.interface.takeInt(u32, .big);
-                if (size % pair_size != 0 or size + 16 > reader.size -| reader.logicalPos()) return error.InvalidEdit;
+                if (size % pair_size != 0 or @as(u64, size) + 16 > reader.size -| reader.logicalPos()) return error.InvalidEdit;
+                // a one-line replacement's prefix is its position
+                if (removed_count == 1 and text_count == 1 and size == 0) return error.InvalidEdit;
                 try reader.seekTo(reader.logicalPos() + size + 16);
             }
             if (reader.logicalPos() != reader.size) return error.InvalidEdit;

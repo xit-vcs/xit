@@ -1623,6 +1623,51 @@ fn testMergeAfterSync(algo: mrg.MergeAlgorithm, orphan: bool) !void {
     try std.testing.expectEqualStrings("a\nb\nX\nd\nE", content);
 }
 
+test "merge after a move" {
+    try testMergeAfterMove(.diff3);
+    try testMergeAfterMove(.patch);
+}
+
+// the source deletes b.txt, then moves a.txt there, so b.txt's entry continues
+// a.txt's history. the target edits the original b.txt. the edits share no
+// history, so the patch merge must fall back to diff3.
+fn testMergeAfterMove(algo: mrg.MergeAlgorithm) !void {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const opts: rp.RepoOpts(.xit) = .{ .is_test = true };
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const temp_path = try temp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(temp_path);
+    const work_path = try std.Io.Dir.path.join(allocator, &.{ temp_path, "repo" });
+    defer allocator.free(work_path);
+    var repo = try rp.Repo(.xit, opts).init(io, allocator, .{ .path = work_path });
+    defer repo.deinit(io, allocator);
+
+    try addFile(.xit, opts, &repo, io, allocator, "a.txt", "1\n2\n3\n4");
+    try addFile(.xit, opts, &repo, io, allocator, "b.txt", "1\n2\n3");
+    const root_oid = try repo.commit(io, allocator, .{ .message = "root", .timestamp = 1 });
+    try repo.remove(io, allocator, &.{"b.txt"}, .{});
+    const deleted_oid = try repo.commit(io, allocator, .{ .message = "delete b", .parent_oids = &.{root_oid}, .timestamp = 2 });
+    try repo.remove(io, allocator, &.{"a.txt"}, .{});
+    try addFile(.xit, opts, &repo, io, allocator, "b.txt", "1\n2\n3\n4");
+    _ = try repo.commit(io, allocator, .{ .message = "move a to b", .parent_oids = &.{deleted_oid}, .timestamp = 3 });
+    try repo.addBranch(io, .{ .name = "source" });
+    try addFile(.xit, opts, &repo, io, allocator, "a.txt", "1\n2\n3\n4");
+    try addFile(.xit, opts, &repo, io, allocator, "b.txt", "ONE\n2\n3");
+    _ = try repo.commit(io, allocator, .{ .message = "target", .parent_oids = &.{root_oid}, .timestamp = 4 });
+    try repo.patchAll(io, allocator, null);
+
+    var switched = try repo.switchDir(io, allocator, .{ .target = .{ .ref = .{ .kind = .head, .name = "master" } } });
+    defer switched.deinit();
+    var merge = try repo.merge(io, allocator, .{ .kind = .full, .action = .{ .new = .{ .algo = algo, .source = &.{.{ .ref = .{ .kind = .head, .name = "source" } }} } } }, null);
+    defer merge.deinit();
+    try std.testing.expect(merge.result == .success);
+    const content = try repo.core.work_dir.readFileAlloc(io, "b.txt", allocator, .limited(4096));
+    defer allocator.free(content);
+    try std.testing.expectEqualStrings("ONE\n2\n3\n4", content);
+}
+
 test "merge at ref" {
     try testMergeAtRef(.git, .{ .is_test = true }, false, .diff3);
     try testMergeAtRef(.xit, .{ .is_test = true }, false, .diff3);
