@@ -24,7 +24,8 @@
 //! chunk-hash->record maps the hash of a chunk to its record, so an identical
 //! chunk anywhere in the repo is stored once. a record is a u8 compress kind, a
 //! u32 adler32 of the uncompressed chunk, then the payload, compressed with zlib
-//! only when that makes the record smaller. integers are big endian.
+//! when attempted and it saves more than 1/16 of the chunk (chunked objects back
+//! off compression after chunks that don't). integers are big endian.
 //!
 //! a record is named by the position of its xitdb byte array, and its payload
 //! starts 8 bytes later, past the array's u64 length. reads seek straight to it,
@@ -378,9 +379,9 @@ fn ensureBuffer(allocator: std.mem.Allocator, buf: *[]u8, min_len: usize) !void 
 }
 
 // build a chunk record in `buffer`: the record header followed by the
-// chunk itself, compressed only if that makes the record smaller
+// chunk itself, compressed only if that saves more than 1/16 of the chunk
 fn makeChunkRecord(
-    comptime compress_chunks: bool,
+    compress_chunks: bool,
     allocator: std.mem.Allocator,
     chunk: []const u8,
     buffer: []u8,
@@ -400,7 +401,7 @@ fn makeChunkRecord(
         var zlib_stream = std.compress.flate.Compress.init(&payload_writer, flate_buf.*, .zlib, .default) catch break :compress null;
         zlib_stream.writer.writeAll(chunk) catch break :compress null;
         zlib_stream.finish() catch break :compress null;
-        if (payload_writer.end >= chunk.len) break :compress null;
+        if (payload_writer.end >= chunk.len - chunk.len / 16) break :compress null;
 
         break :compress payload_writer.end;
     };
@@ -459,6 +460,8 @@ pub fn writeChunks(
         const chunk_map_cursor = try state.extra.moment.putCursor(hash.hashInt(repo_opts.hash, "chunk-hash->record"));
         const chunk_map = try DB.CountedHashMap(.read_write).init(chunk_map_cursor);
         var end_offset: u64 = 0;
+        var skip_limit: u32 = 0;
+        var skip_remaining: u32 = 0;
         while (chunk_maybe) |chunk| : (chunk_maybe = try iter.next(&hashed.reader, chunk_buffer)) {
             // hash the chunk
             var chunk_hash_bytes: [hash.byteLen(repo_opts.hash)]u8 = @splat(0);
@@ -470,7 +473,21 @@ pub fn writeChunks(
                 .{ try chunk_cursor.slot(), try chunk_cursor.count() }
             else blk: {
                 try ensureBuffer(allocator, &value_buffer, chunk_record_header_size + max_chunk);
-                const record = try makeChunkRecord(repo_opts.extra.compress_chunks, allocator, chunk, value_buffer, &flate_buf);
+                // after incompressible chunks, skip compression for up to 64 newly
+                // written chunks before probing again; skipped chunks stay
+                // uncompressed if shared later
+                const try_compress = repo_opts.extra.compress_chunks and skip_remaining == 0;
+                const record = try makeChunkRecord(try_compress, allocator, chunk, value_buffer, &flate_buf);
+                if (skip_remaining > 0) {
+                    skip_remaining -= 1;
+                } else if (try_compress and chunk.len > 8) {
+                    if (record[0] == @backingInt(CompressKind.zlib)) {
+                        skip_limit = 0;
+                    } else {
+                        skip_limit = if (skip_limit == 0) 1 else @min(skip_limit * 2, 64);
+                        skip_remaining = skip_limit;
+                    }
+                }
                 var chunk_cursor = try chunk_map.putCursor(chunk_hash_int);
                 var record_writer = try chunk_cursor.writer(&.{});
                 try record_writer.interface.writeAll(record);
