@@ -70,6 +70,7 @@ fn RepoOptsInternal(comptime repo_kind: RepoKind, comptime hash_kind_known: bool
     return struct {
         hash: HashKindType = if (hash_kind_known) .sha1 else null,
         buffer_size: usize = 2048,
+        file_buffer_size: usize = 65536,
         net_buffer_size: usize = 65536,
         read_size: usize = 2048,
         max_read_size: usize = 4096,

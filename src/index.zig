@@ -304,8 +304,9 @@ pub fn Index(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOpts(re
                     defer file.close(io);
 
                     // make reader
-                    var reader_buffer: [repo_opts.buffer_size]u8 = @splat(0);
-                    var reader = file.reader(io, &reader_buffer);
+                    const reader_buffer = try self.allocator.alloc(u8, repo_opts.file_buffer_size);
+                    defer self.allocator.free(reader_buffer);
+                    var reader = file.reader(io, reader_buffer);
 
                     // write object
                     var oid: [hash.byteLen(repo_opts.hash)]u8 = @splat(0);

@@ -61,7 +61,7 @@ pub fn LineIterator(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.Repo
                     const header = try allocator.print("blob {}\x00", .{file_size});
                     defer allocator.free(header);
 
-                    var reader_buffer: [repo_opts.buffer_size]u8 = @splat(0);
+                    var reader_buffer: [repo_opts.file_buffer_size]u8 = undefined;
                     var reader = file.reader(io, &reader_buffer);
 
                     var oid: [hash.byteLen(repo_opts.hash)]u8 = @splat(0);

@@ -41,8 +41,9 @@ pub fn writeObject(
     var hasher = hash.Hasher(repo_opts.hash).init(.{});
     hasher.update(header_str);
 
-    var hash_buffer: [repo_opts.buffer_size]u8 = @splat(0);
-    var hashed = reader.hashed(hasher, &hash_buffer);
+    var limited = reader.limited(.limited64(header.size), &.{});
+    var hash_buffer: [repo_opts.file_buffer_size]u8 = undefined;
+    var hashed = limited.interface.hashed(hasher, &hash_buffer);
 
     switch (repo_kind) {
         .git => {

@@ -74,7 +74,7 @@ pub fn hashReader(
     hasher.final(out);
 }
 
-pub fn hashBuffer(comptime hash_kind: HashKind, buffer: []const u8, out: *[byteLen(hash_kind)]u8) !void {
+pub fn hashBuffer(comptime hash_kind: HashKind, buffer: []const u8, out: *[byteLen(hash_kind)]u8) void {
     var hasher = Hasher(hash_kind).init(.{});
     hasher.update(buffer);
     hasher.final(out);

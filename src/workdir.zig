@@ -305,7 +305,7 @@ pub fn indexDiffersFromWorkDir(
                     var header_buffer: [256]u8 = @splat(0); // should be plenty of space
                     const header = try std.mem.print(&header_buffer, "blob {}\x00", .{meta.size});
 
-                    var reader_buffer: [repo_opts.buffer_size]u8 = @splat(0);
+                    var reader_buffer: [repo_opts.file_buffer_size]u8 = undefined;
                     var reader = file.reader(io, &reader_buffer);
 
                     var oid: [hash.byteLen(repo_opts.hash)]u8 = @splat(0);
@@ -514,13 +514,11 @@ pub fn objectToFile(
             defer out_file.close(io);
 
             // write the decompressed data to the output file
-            var writer = out_file.writer(io, &.{});
-            var read_buffer: [repo_opts.read_size]u8 = @splat(0);
-            while (true) {
-                const size = try obj_rdr.interface.readSliceShort(&read_buffer);
-                if (size == 0) break;
-                try writer.interface.writeAll(read_buffer[0..size]);
-            }
+            const write_buffer = try allocator.alloc(u8, repo_opts.file_buffer_size);
+            defer allocator.free(write_buffer);
+            var writer = out_file.writer(io, write_buffer);
+            _ = try obj_rdr.interface.streamRemaining(&writer.interface);
+            try writer.interface.flush();
         },
         .tree => {
             // load the tree
