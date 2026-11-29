@@ -774,9 +774,10 @@ pub fn PatchApplication(comptime opts: rp.RepoOpts(.xit)) type {
                     try buffer.writer.writeInt(u32, line.line, .big);
                 }
                 // stable positions let later chunks remain shared after an
-                // insertion or deletion. cap long runs at 256 entries.
-                const left = if (i == 0) "" else lines[i - 1].position;
-                if (i + 1 < gaps.len and i + 1 - start < 256 and std.hash.Wyhash.hash(0, left) & 63 != 0) continue;
+                // insertion or deletion. a chunk ends with the line that names
+                // the next one, so an edit beside it rewrites only one chunk.
+                // cap long runs at 256 entries.
+                if (i < lines.len and i + 1 - start < 256 and std.hash.Wyhash.hash(0, lines[i].position) & 63 != 0) continue;
                 const chunk_start = if (start == 0) "" else lines[start - 1].position;
                 while (old_index < before.len and std.mem.lessThan(u8, before[old_index].start, chunk_start)) {
                     try list.remove(@intCast(new_index));
