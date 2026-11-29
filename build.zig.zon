@@ -3,12 +3,12 @@
     .version = "0.0.0",
     .dependencies = .{
         .xitdb = .{
-            .url = "git+https://github.com/xit-vcs/xitdb#89da8e76f0dd82baefeadb656f0f734bf920be05",
-            .hash = "xitdb-0.0.0-EEFkxq84BwB62yaAHtAMvKm5jOC2z7yH6stgjA9bp5nL",
+            .url = "git+https://github.com/xit-vcs/xitdb#88c63db52169fec4e377cd1904cd6fee97480766",
+            .hash = "xitdb-0.0.0-EEFkxtZDBwDk8bPr7bcdphytCQpjvllSKeQoDVsybjdm",
         },
         .xitui = .{
-            .url = "git+https://github.com/xit-vcs/xitui#3d6e0a9d87ca071a3adaa500b6ded3999e07a988",
-            .hash = "xitui-0.0.0--YPVyPbGAwDTO5SA_BtRX7b1CeX3YmdJPh7CXCiPvI-s",
+            .url = "git+https://github.com/xit-vcs/xitui#db49911190a52a5d4392adcf5f6c5ed5d96170f2",
+            .hash = "xitui-0.0.0--YPVyFrkAwD8t-5_R6DmgQjAd1TceatTTKwX8pCXQm5X",
         },
     },
     .paths = .{
