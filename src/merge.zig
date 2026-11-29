@@ -660,7 +660,7 @@ fn writeBlobWithPatches(
     if (patch_ids.items.len == 0) return null;
 
     // apply patches together to check their dependencies
-    var application = patch.applyPatches(repo_opts, state.readOnly().extra.moment, snapshots.target, snapshots.base, allocator, path, patch_ids.items) catch |err| switch (err) {
+    var application = patch.applyPatches(repo_opts, state.readOnly().extra.moment, snapshots.target, snapshots.source[snapshots.source.len - 1], allocator, path, patch_ids.items) catch |err| switch (err) {
         error.MissingPatchDependency => return null,
         else => return err,
     };

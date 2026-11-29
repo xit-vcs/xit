@@ -59,7 +59,7 @@
 //! positions are sequences of (u64 ordinal, edit id) pairs, compared as bytes.
 //! lines under the same prefix are siblings ordered by ordinal, then by id. an
 //! edit's lines get ordinals strictly between its neighbors' ordinals at the
-//! shallowest level with room, padding with zero pairs when the left neighbor
+//! shallowest level with room, padding with (1, 0) pairs when the left neighbor
 //! is shorter. appends and prepends step by a fixed stride so room lasts;
 //! other insertions divide the interval. only an exhausted interval nests.
 //! a one-line replacement keeps the removed line's position; several lines
@@ -567,16 +567,16 @@ pub fn readCommitStats(
     return stats;
 }
 
-// the base snapshot, when given, must be an ancestor of the target snapshot
-// and of every commit the patches came from. edits it already applied are
-// skipped during conflict detection, since every new edit was made on a
-// lineage that included them. the patches themselves must come from one
-// first-parent chain; they aren't checked for conflicts with each other.
+// the source snapshot, when given, is the one the patches lead to. edits it
+// applied are skipped during conflict detection: every new edit was made with
+// them, so none can conflict with one, and whatever a new edit depends on is
+// among them. the patches themselves must come from one first-parent chain;
+// they aren't checked for conflicts with each other.
 pub fn applyPatches(
     comptime opts: rp.RepoOpts(.xit),
     moment: *const rp.Repo(.xit, opts).DB.HashMap(.read_only),
     snapshot: rp.Repo(.xit, opts).DB.Cursor(.read_only),
-    base_snapshot: ?rp.Repo(.xit, opts).DB.Cursor(.read_only),
+    source_snapshot: ?rp.Repo(.xit, opts).DB.Cursor(.read_only),
     allocator: std.mem.Allocator,
     path: []const u8,
     patch_hashes: []const hash.HashInt(opts.hash),
@@ -588,14 +588,14 @@ pub fn applyPatches(
         .edits = .empty,
     };
     errdefer application.deinit(allocator);
-    const base_edits: ?DB.HashSet(.read_only) = if (base_snapshot) |base| blk: {
-        const cursor = (try base.readPath(void, &.{
+    const source_edits: ?DB.HashSet(.read_only) = if (source_snapshot) |source| blk: {
+        const cursor = (try source.readPath(void, &.{
             .{ .hash_map_get = .{ .value = path_hash } },
             .{ .array_list_get = @backingInt(FileField.edit_set) },
         })) orelse break :blk null;
         break :blk try DB.HashSet(.read_only).init(cursor);
     } else null;
-    try applyPatchesToFile(opts, &application, allocator, patch_hashes, .merge, base_edits);
+    try applyPatchesToFile(opts, &application, allocator, patch_hashes, .merge, source_edits);
     return application;
 }
 
@@ -606,7 +606,7 @@ fn applyPatchesToFile(
     allocator: std.mem.Allocator,
     patch_hashes: []const hash.HashInt(opts.hash),
     kind: PatchApplicationKind,
-    base_edits: ?rp.Repo(.xit, opts).DB.HashSet(.read_only),
+    source_edits: ?rp.Repo(.xit, opts).DB.HashSet(.read_only),
 ) !void {
     const Id = hash.HashInt(opts.hash);
     const file = &application.file;
@@ -686,16 +686,16 @@ fn applyPatchesToFile(
     var other_arena = std.heap.ArenaAllocator.init(allocator);
     defer other_arena.deinit();
 
-    // only edits concurrent with the new ones can conflict. collect them once,
-    // without reading the file's entire history for each new edit.
+    // only edits the source lacks can conflict with the new ones. collect them
+    // once, without reading the file's entire history for each new edit.
     var concurrent: std.ArrayList(Id) = .empty;
     defer concurrent.deinit(allocator);
     if (file.edit_set) |old_edits| {
         var iter = try old_edits.iterator();
         while (try iter.next()) |entry| {
             const other_id = (try entry.readKeyValuePair()).hash;
-            if (base_edits) |base| {
-                if (try base.getSlot(other_id) != null) continue;
+            if (source_edits) |source| {
+                if (try source.getSlot(other_id) != null) continue;
             }
             try concurrent.append(allocator, other_id);
         }
@@ -944,7 +944,6 @@ pub fn File(comptime opts: rp.RepoOpts(.xit)) type {
         };
         // where an edit's lines go: under prefix, with ordinals strictly between lo and hi
         const Placement = struct { prefix: []const u8, lo: u64, hi: u64 };
-        const Lineage = struct { edit: Id, deletion: Id };
         const Edit = struct {
             id: Id,
             cursor: DB.Cursor(.read_only),
@@ -957,12 +956,13 @@ pub fn File(comptime opts: rp.RepoOpts(.xit)) type {
             id: Line,
             position: []const u8,
         };
+        // a half-open range of positions
         pub const Region = struct {
             start: []const u8,
             end: []const u8,
 
             pub fn contains(self: Region, pos: []const u8) bool {
-                return !less(pos, self.start) and (less(pos, self.end) or std.mem.startsWith(u8, pos, self.end));
+                return !less(pos, self.start) and less(pos, self.end);
             }
         };
 
@@ -976,8 +976,6 @@ pub fn File(comptime opts: rp.RepoOpts(.xit)) type {
         chunks: []const Chunk = &.{},
         edit_list: EditList = .{},
         regions: std.ArrayList(Region) = .empty,
-        // whether an edit descends from a deletion, memoized for one application
-        lineage: std.AutoHashMapUnmanaged(Lineage, bool) = .empty,
 
         pub fn load(moment: *const DB.HashMap(.read_only), snapshot: DB.Cursor(.read_only), allocator: std.mem.Allocator, path_hash: Id) !Self {
             const edit_cursor = try snapshot.readPath(void, &.{
@@ -1111,12 +1109,15 @@ pub fn File(comptime opts: rp.RepoOpts(.xit)) type {
         fn conflict(self: *Self, a: Edit, ar: Region, b: Edit, allocator: std.mem.Allocator) !?Region {
             if (a.id == b.id) return null;
             if (a.text_count == 0 and b.text_count == 0) return null;
-            const br = try self.range(b, allocator);
             var overlaps = false;
             if (a.removed_count == 0 and b.removed_count == 0) {
-                // the same gap, whatever room each insertion found for its lines
-                overlaps = std.mem.eql(u8, a.gap.start, b.gap.start) and std.mem.eql(u8, a.gap.end orelse "", b.gap.end orelse "");
-            } else {
+                // overlapping gaps, whatever room each insertion found for its lines
+                if (b.gap.end) |end| if (!less(a.gap.start, end)) return null;
+                if (a.gap.end) |end| if (!less(b.gap.start, end)) return null;
+                overlaps = true;
+            }
+            const br = try self.range(b, allocator);
+            if (!overlaps) {
                 if (!ar.contains(br.start) and !br.contains(ar.start)) return null;
                 if (a.removed_count > 0 and b.removed_count > 0) {
                     var i: u32 = 0;
@@ -1143,57 +1144,25 @@ pub fn File(comptime opts: rp.RepoOpts(.xit)) type {
                         }
                     }
                 }
-                if (!overlaps and a.text_count > 0 and b.removed_count > 0) overlaps = try self.placedInside(a, br, b, allocator);
-                if (!overlaps and b.text_count > 0 and a.removed_count > 0) overlaps = try self.placedInside(b, ar, a, allocator);
+                if (!overlaps and a.text_count > 0 and b.removed_count > 0) overlaps = try self.placedInside(a, br, allocator);
+                if (!overlaps and b.text_count > 0 and a.removed_count > 0) overlaps = try self.placedInside(b, ar, allocator);
             }
             if (!overlaps) return null;
-            return .{ .start = if (less(ar.start, br.start)) ar.start else br.start, .end = if (endsBefore(ar.end, br.end)) br.end else ar.end };
+            return .{ .start = if (less(ar.start, br.start)) ar.start else br.start, .end = if (less(ar.end, br.end)) br.end else ar.end };
         }
 
-        // whether the edit put a surviving line strictly inside the deleted
-        // range without descending from the deletion
-        fn placedInside(self: *Self, edit: Edit, region: Region, deletion: Edit, allocator: std.mem.Allocator) !bool {
+        // whether the edit put a surviving line strictly inside the deleted range
+        fn placedInside(self: *Self, edit: Edit, region: Region, allocator: std.mem.Allocator) !bool {
             const shape = storedFrom(edit, try placement(edit, allocator));
+            // the lines are in position order, so the outer two rule out most edits
             const first = try nodeFromEdit(edit.id, shape, 0, allocator);
-            if (!less(region.start, first.position) or !less(first.position, region.end)) return false;
-            if (try self.inLineage(edit, deletion.id, allocator)) return false;
+            const last = try nodeFromEdit(edit.id, shape, edit.text_count - 1, allocator);
+            if (!less(region.start, last.position) or !less(first.position, region.end)) return false;
             for (0..edit.text_count) |index| {
                 const line = try nodeFromEdit(edit.id, shape, index, allocator);
-                if (region.contains(line.position) and self.survives(line)) return true;
+                if (less(region.start, line.position) and less(line.position, region.end) and self.survives(line)) return true;
             }
             return false;
-        }
-
-        // an edit descends from a deletion when any edit it depends on does:
-        // the creators of the lines it replaced, or for an insertion the gap's
-        // dependencies and the lines it nests under. memoized, so a chain of
-        // rewrites is walked once rather than once per rewrite.
-        fn inLineage(self: *Self, edit: Edit, id: Id, allocator: std.mem.Allocator) !bool {
-            const key = Lineage{ .edit = edit.id, .deletion = id };
-            if (self.lineage.get(key)) |found| return found;
-            var deps: std.array_hash_map.Auto(Id, void) = .empty;
-            defer deps.deinit(allocator);
-            if (edit.removed_count > 0) {
-                for (try removedIds(edit, allocator)) |line| try deps.put(allocator, @as(LineId(opts.hash), @bitCast(line)).edit_id, {});
-            } else {
-                for (edit.gap.deps) |dep| try deps.put(allocator, dep, {});
-                const where = try placeBetween(edit.gap.start, edit.gap.end, edit.text_count, allocator);
-                var pairs = std.Io.Reader.fixed(where.prefix);
-                while (pairs.bufferedLen() >= pair_size) {
-                    _ = try pairs.takeInt(u64, .big);
-                    const owner = try pairs.takeInt(Id, .big);
-                    if (owner != 0) try deps.put(allocator, owner, {}); // zero pairs are padding
-                }
-            }
-            var found = false;
-            for (deps.keys()) |dep| {
-                if (dep == id or try self.inLineage(try self.readEdit(dep, allocator), id, allocator)) {
-                    found = true;
-                    break;
-                }
-            }
-            try self.lineage.put(self.arena.allocator(), key, found);
-            return found;
         }
 
         // lines sharing a position, like competing one-line replacements, differ by id
@@ -1220,7 +1189,7 @@ pub fn File(comptime opts: rp.RepoOpts(.xit)) type {
 
         fn addRegion(self: *Self, value: Region) !void {
             for (self.regions.items) |region| {
-                if (!less(value.start, region.start) and !endsBefore(region.end, value.end)) return;
+                if (!less(value.start, region.start) and !less(region.end, value.end)) return;
             }
             const allocator = self.arena.allocator();
             var start: []const u8 = try allocator.dupe(u8, value.start);
@@ -1231,7 +1200,7 @@ pub fn File(comptime opts: rp.RepoOpts(.xit)) type {
                 const other = self.regions.items[i];
                 if (region.contains(other.start) or other.contains(region.start)) {
                     if (less(other.start, start)) start = other.start;
-                    if (endsBefore(end, other.end)) end = other.end;
+                    if (less(end, other.end)) end = other.end;
                     _ = self.regions.swapRemove(i);
                     i = 0;
                 } else i += 1;
@@ -1243,11 +1212,14 @@ pub fn File(comptime opts: rp.RepoOpts(.xit)) type {
             if (edit.removed_count == 0) {
                 // the whole interval, so concurrent insertions into one gap share a range
                 const where = try placeBetween(edit.gap.start, edit.gap.end, edit.text_count, allocator);
-                return .{ .start = try bound(allocator, where.prefix, where.lo + 1), .end = try bound(allocator, where.prefix, where.hi - 1) };
+                return .{ .start = try bound(allocator, where.prefix, where.lo + 1), .end = try bound(allocator, where.prefix, where.hi) };
             }
+            // past the last removed line and whatever replaced it, which nests
+            // under it at ordinal zero, but before lines inserted after it,
+            // which nest at ordinal one or more
             return .{
                 .start = (try self.node(try removedAt(edit, 0), allocator)).position,
-                .end = (try self.node(try removedAt(edit, edit.removed_count - 1), allocator)).position,
+                .end = try bound(allocator, (try self.node(try removedAt(edit, edit.removed_count - 1), allocator)).position, 1),
             };
         }
 
@@ -1295,21 +1267,26 @@ pub fn File(comptime opts: rp.RepoOpts(.xit)) type {
             // a one-line replacement keeps the removed line's position
             if (text_count == 1) return .{ .prefix = removed[0].position, .lo = 0, .hi = max_ordinal };
             // several lines replacing one nest under it. lines may already be
-            // nested there, and no ordinal is ever zero, so a zero pair with
-            // the edit's id gives them a space before all of those.
+            // nested there, and only replacements use ordinal zero, so a zero
+            // pair with the edit's id gives them a space before all of those.
             return .{ .prefix = try position(allocator, removed[0].position, 0, id), .lo = 0, .hi = max_ordinal };
         }
 
         // finds the shallowest level with room for the ordinals strictly between
         // positions a and b, else goes deeper under a, padding past its end with
-        // zero pairs. b is only a bound while it still shares the prefix.
+        // (1, 0) pairs, after replacements' (0, id) and before any placed line.
+        // b is only a bound while it still shares the prefix.
         fn placeBetween(a: []const u8, b_maybe: ?[]const u8, text_count: u32, allocator: std.mem.Allocator) !Placement {
             var prefix: std.ArrayList(u8) = .empty;
             defer prefix.deinit(allocator);
             var level: usize = 0;
             const b = b_maybe orelse "";
             var b_active = b_maybe != null;
-            const zero_pair: [pair_size]u8 = @splat(0);
+            const padding: [pair_size]u8 = comptime blk: {
+                var pair: [pair_size]u8 = @splat(0);
+                std.mem.writeInt(u64, pair[0..8], 1, .big);
+                break :blk pair;
+            };
             while (true) : (level += 1) {
                 const a_pair: ?[]const u8 = if ((level + 1) * pair_size <= a.len) a[level * pair_size ..][0..pair_size] else null;
                 const b_pair: ?[]const u8 = if (b_active and (level + 1) * pair_size <= b.len) b[level * pair_size ..][0..pair_size] else null;
@@ -1318,7 +1295,7 @@ pub fn File(comptime opts: rp.RepoOpts(.xit)) type {
                 if (hi > lo and hi - lo - 1 >= text_count) {
                     return .{ .prefix = try allocator.dupe(u8, prefix.items), .lo = lo, .hi = hi };
                 }
-                const pair = a_pair orelse &zero_pair;
+                const pair = a_pair orelse &padding;
                 try prefix.appendSlice(allocator, pair);
                 b_active = if (b_pair) |other| std.mem.eql(u8, pair, other) else false;
             }
@@ -1444,13 +1421,6 @@ pub fn File(comptime opts: rp.RepoOpts(.xit)) type {
             @memcpy(result[0..prefix.len], prefix);
             std.mem.writeInt(u64, result[prefix.len..][0..8], ordinal, .big);
             return result;
-        }
-
-        fn endsBefore(a: []const u8, b: []const u8) bool {
-            // an end position includes everything nested inside it
-            if (std.mem.startsWith(u8, b, a)) return false;
-            if (std.mem.startsWith(u8, a, b)) return true;
-            return less(a, b);
         }
 
         fn less(a: []const u8, b: []const u8) bool {
