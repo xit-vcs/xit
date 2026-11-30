@@ -89,7 +89,7 @@ pub fn writeObject(
             compressed_lock.success = true;
         },
         .xit => {
-            try chunk.writeChunks(repo_opts, state, allocator, &hashed, header.size, header.kind.name(), hash_bytes_buffer);
+            try chunk.writeChunks(repo_opts, state, io, allocator, &hashed, header.size, header.kind.name(), hash_bytes_buffer);
         },
     }
 }
@@ -1296,6 +1296,12 @@ pub fn copyFromObjectIterator(
     io: std.Io,
     progress_ctx_maybe: ?repo_opts.ProgressCtx,
 ) !void {
+    // segments are synced once at the end rather than after every object
+    if (repo_kind == .xit) state.core.segment_files.sync_deferrals += 1;
+    defer if (repo_kind == .xit) {
+        state.core.segment_files.sync_deferrals -= 1;
+    };
+
     if (repo_opts.ProgressCtx != void) {
         if (progress_ctx_maybe) |progress_ctx| {
             try progress_ctx.run(io, .{ .start = .{
@@ -1331,6 +1337,7 @@ pub fn copyFromObjectIterator(
             }
         }
     }
+    if (repo_kind == .xit) try chunk.syncSegment(&state.core.segment_files, io);
 
     if (repo_opts.ProgressCtx != void) {
         if (progress_ctx_maybe) |progress_ctx| {
@@ -1352,6 +1359,12 @@ pub fn copyFromPackIterator(
     comptime check_references: bool,
 ) !void {
     if (check_references and repo_kind != .xit) @compileError("only the xit backend keeps every stored object's closure, so only it can check references");
+
+    // segments are synced once at the end rather than after every object
+    if (repo_kind == .xit) state.core.segment_files.sync_deferrals += 1;
+    defer if (repo_kind == .xit) {
+        state.core.segment_files.sync_deferrals -= 1;
+    };
 
     if (repo_opts.ProgressCtx != void) {
         if (progress_ctx_maybe) |progress_ctx| {
@@ -1392,6 +1405,7 @@ pub fn copyFromPackIterator(
         .pack_iter = pack_iter,
         .progress_ctx_maybe = progress_ctx_maybe,
     });
+    if (repo_kind == .xit) try chunk.syncSegment(&state.core.segment_files, io);
 
     if (repo_opts.ProgressCtx != void) {
         if (progress_ctx_maybe) |progress_ctx| {

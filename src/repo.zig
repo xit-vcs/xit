@@ -15,6 +15,7 @@ const net = @import("./net.zig");
 const net_refspec = @import("./net/refspec.zig");
 const un = @import("./undo.zig");
 const gc = @import("./gc.zig");
+const chunk = @import("./chunk.zig");
 const server_upload_pack = @import("./net/server/upload_pack.zig");
 const server_receive_pack = @import("./net/server/receive_pack.zig");
 const server_http_backend = @import("./net/server/http_backend.zig");
@@ -164,6 +165,7 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                 temp_path: ?[]const u8,
                 db_file: std.Io.File,
                 db: DB,
+                segment_files: chunk.SegmentFiles = .{},
 
                 /// used by read-only fns to get a moment without starting a transaction
                 pub fn latestMoment(self: *@This()) !DB.HashMap(.read_only) {
@@ -568,6 +570,7 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                     if (self.core.global_config_path) |path| allocator.free(path);
                     if (self.core.temp_path) |path| allocator.free(path);
                     self.core.db_file.close(io);
+                    self.core.segment_files.deinit(io);
                     if (DB != void) {
                         self.core.db.core.memory.buffer.deinit();
                         allocator.destroy(self.core.db.core.memory.buffer);

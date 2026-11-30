@@ -300,6 +300,7 @@ fn pruneWithSets(
         .{ patch.COMMIT_ID_TO_STATS_KEY, 1 },
         .{ "patch-id->edit-list", 1 },
         .{ "edit-id->edit", 1 },
+        // temporary old chunk layout support
         .{ "chunk-hash->record", 1 },
     }) |map| {
         const cursor = try state.extra.moment.getCursor(hash.hashInt(repo_opts.hash, map[0])) orelse continue;
@@ -315,6 +316,7 @@ fn pruneWithSets(
     // because entries can't be removed while the map is being iterated.
     // writing copies the map, so the cursor keeps seeing every entry.
 
+    // temporary old chunk layout support
     const referenced_positions = try SetsDb(repo_opts).HashSet(.read_write).init(try sets.putCursor(hash.hashInt(repo_opts.hash, "referenced-positions")));
     try pruneObjects(repo_opts, state, io, live_oids, referenced_positions, progress_ctx_maybe);
     try pruneOidMap(repo_opts, state, io, patches, "patch-id->edit-list", progress_ctx_maybe);
@@ -325,6 +327,8 @@ fn pruneWithSets(
     try pruneOidMap(repo_opts, state, io, live_oids, "commit-id->snapshot", progress_ctx_maybe);
     try pruneOidMap(repo_opts, state, io, live_oids, patch.COMMIT_ID_TO_STATS_KEY, progress_ctx_maybe);
 
+    // temporary old chunk layout support: records no live object points at are
+    // removed. chunks in segments are kept, since segments aren't reclaimed yet.
     if (try state.extra.moment.getCursor(hash.hashInt(repo_opts.hash, "chunk-hash->record"))) |old_chunk_map_cursor| {
         const old_chunk_map = try DB.CountedHashMap(.read_only).init(old_chunk_map_cursor);
         const new_chunk_map_cursor = try state.extra.moment.putCursor(hash.hashInt(repo_opts.hash, "chunk-hash->record"));
@@ -569,7 +573,8 @@ fn pruneObjects(
             _ = try new_map.remove(kv_pair.hash);
             continue;
         }
-        // only a chunked object points at records, through the slots after its first element
+        // temporary old chunk layout support: only an old chunked object points
+        // at records, through the slots after its first element
         if ((try kv_pair.value_cursor.slot()).tag != .array_list) continue;
         const list = try DB.ArrayList(.read_only).init(kv_pair.value_cursor);
         var records = try list.iteratorFrom(1);

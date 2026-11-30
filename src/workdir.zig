@@ -8,6 +8,7 @@ const fs = @import("./fs.zig");
 const rp = @import("./repo.zig");
 const tr = @import("./tree.zig");
 const mrg = @import("./merge.zig");
+const chunk = @import("./chunk.zig");
 
 pub const IndexStatusKind = enum {
     added,
@@ -349,6 +350,12 @@ pub fn addPaths(
     allocator: std.mem.Allocator,
     paths: []const []const u8,
 ) !void {
+    // segments are synced once at the end rather than after every file
+    if (repo_kind == .xit) state.core.segment_files.sync_deferrals += 1;
+    defer if (repo_kind == .xit) {
+        state.core.segment_files.sync_deferrals -= 1;
+    };
+
     var index = try idx.Index(repo_kind, repo_opts).init(state.readOnly(), io, allocator);
     defer index.deinit();
 
@@ -358,6 +365,7 @@ pub fn addPaths(
 
         try index.addOrRemovePath(state, io, path_parts, .add, null);
     }
+    if (repo_kind == .xit) try chunk.syncSegment(&state.core.segment_files, io);
 
     try index.write(allocator, state, io);
 }
@@ -818,6 +826,14 @@ pub fn migrate(
         try index.removeChildren(path, null);
     }
 
+    // temporary old chunk layout support: adding back a file that was just
+    // checked out only appends chunks when its object is in the old layout.
+    // segments are then synced once at the end rather than after every file.
+    if (repo_kind == .xit) state.core.segment_files.sync_deferrals += 1;
+    defer if (repo_kind == .xit) {
+        state.core.segment_files.sync_deferrals -= 1;
+    };
+
     for (add_files.keys(), add_files.values()) |path, tree_entry| {
         if (update_work_dir) {
             // update the work dir and index from the new file
@@ -830,6 +846,8 @@ pub fn migrate(
             try index.addTreeEntry(state.readOnly(), io, allocator, &tree_entry, path_parts);
         }
     }
+    // temporary old chunk layout support
+    if (repo_kind == .xit) try chunk.syncSegment(&state.core.segment_files, io);
 }
 
 pub fn restore(

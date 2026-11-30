@@ -4644,14 +4644,14 @@ fn testMergeDryRun(
 }
 
 test "inline and chunked objects" {
-    // an empty object has no chunk at all, so it keeps an empty chunk info
-    try testObjectStorage(0, false, false);
+    // an empty object is stored inline with an empty chunk
+    try testObjectStorage(0, true, false);
     try testObjectStorage(1, true, false);
     // anything up to the minimum chunk size is a single chunk
     try testObjectStorage(4096, true, false);
     try testObjectStorage(200_000, false, false);
     // a gc moves every record
-    try testObjectStorage(0, false, true);
+    try testObjectStorage(0, true, true);
     try testObjectStorage(1, true, true);
     try testObjectStorage(4096, true, true);
     try testObjectStorage(200_000, false, true);
@@ -4749,6 +4749,107 @@ test "shared chunks survive gc" {
     const actual = try reader.interface.allocRemaining(allocator, .unlimited);
     defer allocator.free(actual);
     try std.testing.expectEqualSlices(u8, kept, actual);
+}
+
+test "segment chunks survive undo and a failed transaction" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const opts: rp.RepoOpts(.xit) = .{ .is_test = true };
+    const DB = rp.Repo(.xit, opts).DB;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const temp_path = try temp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(temp_path);
+    const work_path = try std.Io.Dir.path.join(allocator, &.{ temp_path, "repo" });
+    defer allocator.free(work_path);
+    var repo = try rp.Repo(.xit, opts).init(io, allocator, .{ .path = work_path });
+    defer repo.deinit(io, allocator);
+
+    // four unrelated multi-chunk blobs, so none shares a chunk with another
+    const content = try allocator.alloc(u8, 800_000);
+    defer allocator.free(content);
+    var prng = std.Random.DefaultPrng.init(600_000);
+    prng.random().bytes(content);
+    const undone = content[0..200_000];
+    const failed = content[200_000..400_000];
+    const kept = content[400_000..600_000];
+    const reopened_content = content[600_000..];
+
+    const add_index = try (try DB.ArrayList(.read_only).init(repo.core.db.rootCursor().readOnly())).count();
+    try addFile(.xit, opts, &repo, io, allocator, "undone", undone);
+    _ = try repo.commit(io, allocator, .{ .message = "undone" });
+    const commit_index = add_index + 1;
+
+    // a transaction that fails after appending its chunks leaves them in the
+    // segment as dead space, which no later write may touch
+    const Ctx = struct {
+        core: *rp.Repo(.xit, opts).Core,
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        content: []const u8,
+
+        pub fn run(ctx: @This(), cursor: *DB.Cursor(.read_write)) !void {
+            var moment = try DB.HashMap(.read_write).init(cursor.*);
+            const state = rp.Repo(.xit, opts).State(.read_write){ .core = ctx.core, .extra = .{ .moment = &moment } };
+            var reader = std.Io.Reader.fixed(ctx.content);
+            var oid: [hash.byteLen(opts.hash)]u8 = undefined;
+            try obj.writeObject(.xit, opts, state, ctx.io, ctx.allocator, &reader, .{ .kind = .blob, .size = ctx.content.len }, &oid);
+            return error.Cancelled;
+        }
+    };
+    const history = try DB.ArrayList(.read_write).init(repo.core.db.rootCursor());
+    try std.testing.expectError(error.Cancelled, history.appendContext(
+        .{ .slot = try history.getSlot(-1) },
+        Ctx{ .core = &repo.core, .io = io, .allocator = allocator, .content = failed },
+    ));
+    const segment_before = try repo.core.repo_dir.readFileAlloc(io, "segments/0", allocator, .limited(content.len * 2));
+    defer allocator.free(segment_before);
+
+    // one that failed after starting the next segment leaves a segment that
+    // the db never names, which is then the one to append to
+    const dead = "dead space";
+    try repo.core.repo_dir.writeFile(io, .{ .sub_path = "segments/1", .data = dead });
+
+    // undoing the add goes back to a moment before any chunk was stored, but
+    // the next write must still append after all of them
+    try repo.undo(io, add_index);
+    try addFile(.xit, opts, &repo, io, allocator, "kept", kept);
+    _ = try repo.commit(io, allocator, .{ .message = "kept" });
+    const segment_after = try repo.core.repo_dir.readFileAlloc(io, "segments/0", allocator, .limited(content.len * 2));
+    defer allocator.free(segment_after);
+    try std.testing.expectEqualSlices(u8, segment_before, segment_after);
+    const next_segment = try repo.core.repo_dir.readFileAlloc(io, "segments/1", allocator, .limited(content.len * 2));
+    defer allocator.free(next_segment);
+    try std.testing.expect(next_segment.len > dead.len);
+    try std.testing.expectEqualStrings(dead, next_segment[0..dead.len]);
+    try repo.core.work_dir.deleteFile(io, "kept");
+    try repo.restore(io, allocator, "kept");
+    const kept_actual = try repo.core.work_dir.readFileAlloc(io, "kept", allocator, .limited(kept.len * 2));
+    defer allocator.free(kept_actual);
+    try std.testing.expectEqualSlices(u8, kept, kept_actual);
+
+    // restoring the undone commit's moment reads its chunks back intact
+    try repo.undo(io, commit_index + 1);
+    try repo.core.work_dir.deleteFile(io, "undone");
+    try repo.restore(io, allocator, "undone");
+    const undone_actual = try repo.core.work_dir.readFileAlloc(io, "undone", allocator, .limited(undone.len * 2));
+    defer allocator.free(undone_actual);
+    try std.testing.expectEqualSlices(u8, undone, undone_actual);
+
+    // a freshly opened repo lists the segments to find the highest-numbered
+    // one, which may follow a gap, and ignores names that aren't numbers
+    try repo.core.repo_dir.writeFile(io, .{ .sub_path = "segments/3", .data = dead });
+    try repo.core.repo_dir.writeFile(io, .{ .sub_path = "segments/notes", .data = dead });
+    var reopened = try rp.Repo(.xit, opts).open(io, allocator, .{ .path = work_path });
+    defer reopened.deinit(io, allocator);
+    try addFile(.xit, opts, &reopened, io, allocator, "reopened", reopened_content);
+    const next_segment_after = try repo.core.repo_dir.readFileAlloc(io, "segments/1", allocator, .limited(content.len * 2));
+    defer allocator.free(next_segment_after);
+    try std.testing.expectEqualSlices(u8, next_segment, next_segment_after);
+    const last_segment = try repo.core.repo_dir.readFileAlloc(io, "segments/3", allocator, .limited(content.len * 2));
+    defer allocator.free(last_segment);
+    try std.testing.expect(last_segment.len > dead.len);
+    try std.testing.expectEqualStrings(dead, last_segment[0..dead.len]);
 }
 
 /// replacement for the removed `"str" ** n` syntax
