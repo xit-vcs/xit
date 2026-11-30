@@ -46,6 +46,13 @@ pub fn TreeDiff(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOpts
             self.arena.deinit();
         }
 
+        // deeper trees are rejected rather than walked, since each level is a
+        // stack frame. git's core.maxTreeDepth allows 2048 on windows.
+        const max_tree_depth = 2048;
+        // how many tags a top-level id may pass through on the way to its tree
+        const max_tag_depth = 16;
+
+        // the ids may name trees, commits, or tags, which are followed to their trees
         pub fn compare(
             self: *TreeDiff(repo_kind, repo_opts),
             state: rp.Repo(repo_kind, repo_opts).State(.read_only),
@@ -54,83 +61,135 @@ pub fn TreeDiff(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOpts
             new_oid_maybe: ?*const [hash.hexLen(repo_opts.hash)]u8,
             path_list_maybe: ?*std.ArrayList([]const u8),
         ) !void {
+            // one list for the whole walk: each level appends its name and
+            // removes it again, so a path is only joined for a recorded change
+            var path_list: std.ArrayList([]const u8) = .empty;
+            defer path_list.deinit(self.allocator);
+            if (path_list_maybe) |prefix| try path_list.appendSlice(self.allocator, prefix.items);
+            try self.compareTrees(state, io, old_oid_maybe, new_oid_maybe, &path_list, true);
+        }
+
+        fn compareTrees(
+            self: *TreeDiff(repo_kind, repo_opts),
+            state: rp.Repo(repo_kind, repo_opts).State(.read_only),
+            io: std.Io,
+            old_oid_maybe: ?*const [hash.hexLen(repo_opts.hash)]u8,
+            new_oid_maybe: ?*const [hash.hexLen(repo_opts.hash)]u8,
+            path_list: *std.ArrayList([]const u8),
+            top: bool,
+        ) !void {
             if (old_oid_maybe == null and new_oid_maybe == null) {
                 return;
             }
-            const old_entries = try self.loadTree(state, io, old_oid_maybe);
-            const new_entries = try self.loadTree(state, io, new_oid_maybe);
+            if (path_list.items.len > max_tree_depth) return error.TreeTooDeep;
+            const old_tree = try self.loadTree(state, io, old_oid_maybe, top);
+            defer old_tree.deinit(self.allocator);
+            const new_tree = try self.loadTree(state, io, new_oid_maybe, top);
+            defer new_tree.deinit(self.allocator);
             // deletions and edits
             {
-                var iter = old_entries.iterator();
+                var iter = old_tree.entries.iterator();
                 while (iter.next()) |old_entry| {
                     const old_key = old_entry.key_ptr.*;
                     const old_value = old_entry.value_ptr.*;
-                    var path_list: std.ArrayList([]const u8) = if (path_list_maybe) |path_list| try path_list.clone(self.arena.allocator()) else .empty;
-                    try path_list.append(self.arena.allocator(), old_key);
-                    const path = try fs.joinPath(self.arena.allocator(), path_list.items);
-                    if (new_entries.get(old_key)) |new_value| {
+                    // names borrow from the loaded trees, which outlive the recursion below
+                    try path_list.append(self.allocator, old_key);
+                    defer _ = path_list.pop();
+                    if (new_tree.entries.get(old_key)) |new_value| {
                         if (!old_value.eql(new_value)) {
                             const old_value_tree = old_value.isTree();
                             const new_value_tree = new_value.isTree();
-                            try self.compare(
+                            try self.compareTrees(
                                 state,
                                 io,
                                 if (old_value_tree) &std.fmt.bytesToHex(&old_value.oid, .lower) else null,
                                 if (new_value_tree) &std.fmt.bytesToHex(&new_value.oid, .lower) else null,
-                                &path_list,
+                                path_list,
+                                false,
                             );
                             if (!old_value_tree or !new_value_tree) {
-                                try self.changes.put(self.allocator, path, Change(repo_opts.hash){ .old = if (old_value_tree) null else old_value, .new = if (new_value_tree) null else new_value });
+                                try self.changes.put(self.allocator, try fs.joinPath(self.arena.allocator(), path_list.items), Change(repo_opts.hash){ .old = if (old_value_tree) null else old_value, .new = if (new_value_tree) null else new_value });
                             }
                         }
                     } else {
                         if (old_value.isTree()) {
-                            try self.compare(state, io, &std.fmt.bytesToHex(&old_value.oid, .lower), null, &path_list);
+                            try self.compareTrees(state, io, &std.fmt.bytesToHex(&old_value.oid, .lower), null, path_list, false);
                         } else {
-                            try self.changes.put(self.allocator, path, Change(repo_opts.hash){ .old = old_value, .new = null });
+                            try self.changes.put(self.allocator, try fs.joinPath(self.arena.allocator(), path_list.items), Change(repo_opts.hash){ .old = old_value, .new = null });
                         }
                     }
                 }
             }
             // additions
             {
-                var iter = new_entries.iterator();
+                var iter = new_tree.entries.iterator();
                 while (iter.next()) |new_entry| {
                     const new_key = new_entry.key_ptr.*;
                     const new_value = new_entry.value_ptr.*;
-                    var path_list: std.ArrayList([]const u8) = if (path_list_maybe) |path_list| try path_list.clone(self.arena.allocator()) else .empty;
-                    try path_list.append(self.arena.allocator(), new_key);
-                    const path = try fs.joinPath(self.arena.allocator(), path_list.items);
-                    if (old_entries.get(new_key)) |_| {
-                        continue;
-                    } else if (new_value.isTree()) {
-                        try self.compare(state, io, null, &std.fmt.bytesToHex(&new_value.oid, .lower), &path_list);
+                    if (old_tree.entries.contains(new_key)) continue;
+                    try path_list.append(self.allocator, new_key);
+                    defer _ = path_list.pop();
+                    if (new_value.isTree()) {
+                        try self.compareTrees(state, io, null, &std.fmt.bytesToHex(&new_value.oid, .lower), path_list, false);
                     } else {
-                        try self.changes.put(self.allocator, path, Change(repo_opts.hash){ .old = null, .new = new_value });
+                        try self.changes.put(self.allocator, try fs.joinPath(self.arena.allocator(), path_list.items), Change(repo_opts.hash){ .old = null, .new = new_value });
                     }
                 }
             }
         }
 
+        const LoadedTree = struct {
+            entries: std.array_hash_map.String(TreeEntry(repo_opts.hash)) = .empty,
+            arena: ?*std.heap.ArenaAllocator = null,
+
+            fn deinit(self: LoadedTree, allocator: std.mem.Allocator) void {
+                if (self.arena) |arena| {
+                    arena.deinit();
+                    allocator.destroy(arena);
+                }
+            }
+        };
+
+        // a top-level id may name a tag or commit, which is followed to its
+        // tree, or a blob, which has no entries. anywhere else, and after a
+        // commit, only a tree is valid.
         fn loadTree(
             self: *TreeDiff(repo_kind, repo_opts),
             state: rp.Repo(repo_kind, repo_opts).State(.read_only),
             io: std.Io,
             oid_maybe: ?*const [hash.hexLen(repo_opts.hash)]u8,
-        ) !std.array_hash_map.String(TreeEntry(repo_opts.hash)) {
-            if (oid_maybe) |oid| {
-                var object = try obj.Object(repo_kind, repo_opts).init(state, io, self.arena.allocator(), oid);
-                // the content is fully parsed during init and lives in the arena,
-                // so only the reader (which holds an open file in the git backend)
-                // needs to be closed. a full deinit would free the entries.
-                defer object.object_reader.deinit();
-                return switch (object.content) {
-                    .blob, .tag => .empty,
-                    .tree => |tree| tree.entries,
-                    .commit => |commit| self.loadTree(state, io, &commit.tree),
-                };
-            } else {
-                return .empty;
+            top: bool,
+        ) !LoadedTree {
+            var oid = (oid_maybe orelse return .{}).*;
+            // a loop rather than recursion, so a crafted chain can't exhaust the stack
+            var peeling = top;
+            var tags_left: usize = max_tag_depth;
+            while (true) {
+                var object = try obj.Object(repo_kind, repo_opts).init(state, io, self.allocator, &oid);
+                switch (object.content) {
+                    .tree => |tree| {
+                        // entries live in object.arena, so close the reader before recursing
+                        object.object_reader.deinit();
+                        return .{ .entries = tree.entries, .arena = object.arena };
+                    },
+                    .blob => {
+                        object.deinit();
+                        if (!peeling) return error.ObjectInvalid;
+                        return .{};
+                    },
+                    .commit => |commit| {
+                        defer object.deinit();
+                        if (!peeling) return error.ObjectInvalid;
+                        peeling = false;
+                        oid = commit.tree;
+                    },
+                    .tag => |tag| {
+                        defer object.deinit();
+                        if (!peeling or tags_left == 0) return error.ObjectInvalid;
+                        tags_left -= 1;
+                        oid = tag.target;
+                    },
+                }
             }
         }
     };
