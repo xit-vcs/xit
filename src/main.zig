@@ -158,19 +158,13 @@ pub fn run(
             if (any_repo_opts.hash) |hash_kind| {
                 var repo = try rp.Repo(repo_kind, any_repo_opts.toRepoOptsWithHash(hash_kind)).open(io, allocator, .{ .path = cwd_path, .global_config_path = global_config_path });
                 defer repo.deinit(io, allocator);
-                // temporary old chunk format support
-                if (repo_kind == .xit and try repo.isOldChunkFormat(io, allocator)) return error.OldChunkFormat;
                 try ui.start(repo_kind, any_repo_opts.toRepoOptsWithHash(hash_kind), &repo, io, allocator, cmd_kind_maybe, color);
             } else {
                 // if no hash was specified, use AnyRepo to detect the hash being used
                 var any_repo = try rp.AnyRepo(repo_kind, any_repo_opts).open(io, allocator, .{ .path = cwd_path, .global_config_path = global_config_path });
                 defer any_repo.deinit(io, allocator);
                 switch (any_repo) {
-                    inline else => |*repo| {
-                        // temporary old chunk format support
-                        if (repo.self_repo_kind == .xit and try repo.isOldChunkFormat(io, allocator)) return error.OldChunkFormat;
-                        try ui.start(repo.self_repo_kind, repo.self_repo_opts, repo, io, allocator, cmd_kind_maybe, color);
-                    },
+                    inline else => |*repo| try ui.start(repo.self_repo_kind, repo.self_repo_opts, repo, io, allocator, cmd_kind_maybe, color),
                 }
             }
         },
@@ -290,12 +284,6 @@ pub fn runPrint(
             \\and the format has changed since then.
             \\
             ,
-            // temporary old chunk format support
-            error.OldChunkFormat =>
-            \\this repo stores its chunks in an older format.
-            \\run `xit gc` to convert it.
-            \\
-            ,
             error.RepoAlreadyExists =>
             \\repo already exists, dummy.
             \\two repos in the same directory makes no sense.
@@ -381,9 +369,6 @@ fn runCommand(
     command: cmd.Command(repo_opts.hash),
     run_opts: RunOpts,
 ) !void {
-    // temporary old chunk format support: only gc can read an old repo, because it converts it
-    if (repo_kind == .xit and command != .gc and try repo.isOldChunkFormat(io, allocator)) return error.OldChunkFormat;
-
     switch (command) {
         .init => {},
         .add => |add_cmd| try repo.add(io, allocator, add_cmd.paths),

@@ -277,10 +277,6 @@ fn hashGeneratedChunks(size: usize) ![std.crypto.hash.Blake3.digest_length]u8 {
 // the compress kind and the chunk hash
 const chunk_record_header_size = @sizeOf(CompressKind) + std.crypto.hash.Blake3.digest_length;
 
-// temporary old chunk format support: old records had an adler32 in place of
-// the chunk hash
-const old_chunk_record_header_size = @sizeOf(CompressKind) + @sizeOf(u32);
-
 // a chunked object is stored as a list. its first element is a blob with one
 // (record size, end offset) entry per chunk, and the rest are slots pointing at
 // the chunk records. positions change when the database is compacted, and as
@@ -513,18 +509,15 @@ fn readRecord(
     chunk_size: usize,
     record_buffer: []u8,
     buf: []u8,
-    old_format: bool, // temporary old chunk format support
 ) !void {
-    // temporary old chunk format support: old records have a smaller header
-    const header_size: usize = if (old_format) old_chunk_record_header_size else chunk_record_header_size;
-    if (record_size < header_size or record_size > record_buffer.len or chunk_size > buf.len) return error.WrongChunkSize;
+    if (record_size < chunk_record_header_size or record_size > record_buffer.len or chunk_size > buf.len) return error.WrongChunkSize;
     var reader = db.core.reader();
     try reader.seekTo(position);
     try reader.interface.readSliceAll(record_buffer[0..record_size]);
     const record = record_buffer[0..record_size];
 
     const compress_kind = std.enums.fromInt(CompressKind, record[0]) orelse return error.InvalidEnumTag;
-    const payload = record[header_size..];
+    const payload = record[chunk_record_header_size..];
 
     const chunk = switch (compress_kind) {
         .none => payload,
@@ -540,11 +533,7 @@ fn readRecord(
     };
 
     if (chunk.len != chunk_size) return error.WrongChunkSize;
-    if (old_format) {
-        // temporary old chunk format support: the adler32 check
-        const expected_checksum = std.mem.readInt(u32, record[@sizeOf(CompressKind)..old_chunk_record_header_size], .big);
-        if (std.hash.Adler32.hash(chunk) != expected_checksum) return error.WrongChunkChecksum;
-    } else if (!std.mem.eql(u8, &chunkHash(chunk), record[@sizeOf(CompressKind)..chunk_record_header_size])) return error.WrongChunkHash;
+    if (!std.mem.eql(u8, &chunkHash(chunk), record[@sizeOf(CompressKind)..chunk_record_header_size])) return error.WrongChunkHash;
 
     // an uncompressed payload still points into the record, so copy it
     if (compress_kind == .none) @memcpy(buf[0..chunk.len], chunk);
@@ -572,8 +561,6 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
         record_buffer: []u8,
         cache_start: u64,
         cache_end: u64,
-        // temporary old chunk format support: read records in the old format
-        old_format: bool = false,
 
         pub fn init(
             state: rp.Repo(.xit, repo_opts).State(.read_only),
@@ -676,7 +663,7 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
                 // an inline object is a single record covering the whole object
                 if (self.inline_record) |location| {
                     const object_size = std.math.cast(usize, self.header.size) orelse return error.WrongChunkSize;
-                    try readRecord(repo_opts, self.db, location.position, location.size, object_size, self.record_buffer, self.chunk_cache, self.old_format);
+                    try readRecord(repo_opts, self.db, location.position, location.size, object_size, self.record_buffer, self.chunk_cache);
                     self.cache_start = 0;
                     self.cache_end = self.header.size;
                 } else {
@@ -714,7 +701,7 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
                     const object_offset = if (chunk_index == 0) 0 else chunk_info[chunk_index - 1].end_offset;
                     // offsets come from the database, so a damaged entry must be an error, not a panic
                     const chunk_size = std.math.cast(usize, std.math.sub(u64, entry.end_offset, object_offset) catch return error.WrongChunkSize) orelse return error.WrongChunkSize;
-                    try readRecord(repo_opts, self.db, entry.position + @sizeOf(u64), entry.size, chunk_size, self.record_buffer, self.chunk_cache, self.old_format);
+                    try readRecord(repo_opts, self.db, entry.position + @sizeOf(u64), entry.size, chunk_size, self.record_buffer, self.chunk_cache);
                     self.cache_start = object_offset;
                     self.cache_end = entry.end_offset;
                 }
