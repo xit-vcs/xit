@@ -443,6 +443,51 @@ pub fn compactDatabase(
     return size_after;
 }
 
+// temporary old chunk format support: rewrites every object in the old chunk
+// format before the mark phase reads any. an object is old when its first
+// record fails the new format's check and passes the old one's. the records
+// left behind are unreferenced, so they are pruned like any dead chunk.
+pub fn convertOldChunkFormat(
+    comptime repo_opts: rp.RepoOpts(.xit),
+    state: rp.Repo(.xit, repo_opts).State(.read_write),
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    progress_ctx_maybe: ?repo_opts.ProgressCtx,
+) !void {
+    const DB = rp.Repo(.xit, repo_opts).DB;
+    const map_key = hash.hashInt(repo_opts.hash, "object-id->content");
+    // taken before anything is written, so it keeps seeing every old entry
+    const old_cursor = (try state.extra.moment.getCursor(map_key)) orelse return;
+    const old_map = try DB.CountedHashMap(.read_only).init(old_cursor);
+
+    try report(repo_opts, io, progress_ctx_maybe, .{ .start = .{ .kind = .writing_object, .estimated_total_items = @intCast(try old_map.count()) } });
+    var iter = try old_map.iterator();
+    while (try iter.next()) |*entry_cursor| {
+        const kv_pair = try entry_cursor.readKeyValuePair();
+        try report(repo_opts, io, progress_ctx_maybe, .{ .complete_one = .writing_object });
+        const oid = std.fmt.bytesToHex(hash.intToBytes(hash.HashInt(repo_opts.hash), kv_pair.hash), .lower);
+        var object_reader = try obj.ObjectReader(.xit, repo_opts).init(state.readOnly(), io, allocator, &oid);
+        defer object_reader.deinit();
+
+        // an empty object reads nothing and is the same in both formats
+        var first_byte: [1]u8 = undefined;
+        if (object_reader.reader.read(&first_byte)) |_| continue else |_| {}
+        object_reader.reader.old_format = true;
+        // read through the chunk reader so a damaged record fails with its own error
+        _ = try object_reader.reader.read(&first_byte);
+        try object_reader.reset();
+
+        // writing an object that is already in the map does nothing
+        const object_map = try DB.CountedHashMap(.read_write).init(try state.extra.moment.putCursor(map_key));
+        _ = try object_map.remove(kv_pair.hash);
+
+        var new_oid: [hash.byteLen(repo_opts.hash)]u8 = undefined;
+        try obj.writeObject(.xit, repo_opts, state, io, allocator, &object_reader.interface, object_reader.header(), &new_oid);
+        if (hash.bytesToInt(repo_opts.hash, &new_oid) != kv_pair.hash) return error.ConvertedObjectIdMismatch;
+    }
+    try report(repo_opts, io, progress_ctx_maybe, .{ .end = .writing_object });
+}
+
 // finds every object reachable from the supplied roots, HEAD, all refs,
 // in-progress merge heads, and blobs staged in the index. this doesn't use
 // ObjectIterator, whose visited set is a heap map with every object in it.

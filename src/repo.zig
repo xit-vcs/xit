@@ -9,7 +9,6 @@ const df = @import("./diff.zig");
 const patch = @import("./patch.zig");
 const mrg = @import("./merge.zig");
 const cfg = @import("./config.zig");
-const chunk = @import("./chunk.zig");
 const tg = @import("./tag.zig");
 const tr = @import("./tree.zig");
 const net = @import("./net.zig");
@@ -98,12 +97,6 @@ fn RepoOptsInternal(comptime repo_kind: RepoKind, comptime hash_kind_known: bool
             .xit => struct {
                 init_db: bool = true, // if false, db will be void (used by AnyRepo)
                 compress_chunks: bool = true,
-                chunk_opts: chunk.FastCdcOpts = .{
-                    .min_size = 4096,
-                    .avg_size = 16384,
-                    .max_size = 65535,
-                    .normalization = .level1,
-                },
             },
         };
 
@@ -1869,6 +1862,8 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                 pub fn run(ctx: @This(), cursor: *DB.Cursor(.read_write)) !void {
                     var moment = try DB.HashMap(.read_write).init(cursor.*);
                     const state = State(.read_write){ .core = ctx.core, .extra = .{ .moment = &moment } };
+                    // temporary old chunk format support
+                    try gc.convertOldChunkFormat(repo_opts, state, ctx.io, ctx.allocator, ctx.progress_ctx_maybe);
                     try gc.prune(repo_opts, state, ctx.io, ctx.allocator, ctx.extra_roots, ctx.progress_ctx_maybe);
                     try un.write(repo_opts, state, std.Io.Timestamp.now(ctx.io, .real).toSeconds(), .{ .gc = .{} });
                 }
@@ -1892,6 +1887,32 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                 .size_before = size_before,
                 .size_after = try gc.compactDatabase(repo_opts, self, io, allocator, progress_ctx_maybe),
             };
+        }
+
+        /// temporary old chunk format support: whether the repo is in the old
+        /// chunk format, which `garbageCollect` converts. only the first
+        /// non-empty object is checked.
+        pub fn isOldChunkFormat(self: *Repo(.xit, repo_opts), io: std.Io, allocator: std.mem.Allocator) !bool {
+            var moment = self.core.latestMoment() catch |err| switch (err) {
+                error.DatabaseIsEmpty => return false,
+                else => |e| return e,
+            };
+            const state = State(.read_only){ .core = &self.core, .extra = .{ .moment = &moment } };
+            const object_map_cursor = (try moment.getCursor(hash.hashInt(repo_opts.hash, "object-id->content"))) orelse return false;
+            const object_map = try DB.CountedHashMap(.read_only).init(object_map_cursor);
+            var iter = try object_map.iterator();
+            while (try iter.next()) |*entry_cursor| {
+                const kv_pair = try entry_cursor.readKeyValuePair();
+                const oid = std.fmt.bytesToHex(hash.intToBytes(hash.HashInt(repo_opts.hash), kv_pair.hash), .lower);
+                var object_reader = try obj.ObjectReader(.xit, repo_opts).init(state, io, allocator, &oid);
+                defer object_reader.deinit();
+                if (object_reader.header().size == 0) continue;
+                var first_byte: [1]u8 = undefined;
+                if (object_reader.reader.read(&first_byte)) |_| return false else |_| {}
+                object_reader.reader.old_format = true;
+                return if (object_reader.reader.read(&first_byte)) |_| true else |_| false;
+            }
+            return false;
         }
     };
 }

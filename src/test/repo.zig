@@ -2052,51 +2052,35 @@ test "merge conflict" {
 
     // same file conflict
     try testMergeConflictSameFile(.git, .{ .read_size = 1, .is_test = true });
-    try testMergeConflictSameFile(.xit, .{ .read_size = 1, .is_test = true, .extra = .{
-        .chunk_opts = .{ .min_size = 1, .avg_size = 2, .max_size = 4, .normalization = .level1 },
-    } });
+    try testMergeConflictSameFile(.xit, .{ .read_size = 1, .is_test = true });
 
     // same file conflict with an empty base
     try testMergeConflictSameFileEmptyBase(.git, .{ .read_size = 1, .is_test = true });
-    try testMergeConflictSameFileEmptyBase(.xit, .{ .read_size = 1, .is_test = true, .extra = .{
-        .chunk_opts = .{ .min_size = 1, .avg_size = 2, .max_size = 4, .normalization = .level1 },
-    } });
+    try testMergeConflictSameFileEmptyBase(.xit, .{ .read_size = 1, .is_test = true });
 
     // same file conflict that is autoresolved
     try testMergeConflictSameFileAutoresolved(.git, .{ .read_size = 1, .is_test = true });
-    try testMergeConflictSameFileAutoresolved(.xit, .{ .read_size = 1, .is_test = true, .extra = .{
-        .chunk_opts = .{ .min_size = 1, .avg_size = 2, .max_size = 4, .normalization = .level1 },
-    } });
+    try testMergeConflictSameFileAutoresolved(.xit, .{ .read_size = 1, .is_test = true });
 
     // same file conflict on neighboring lines that is autoresolved only with patch-based merging
     try testMergeConflictSameFileAutoresolvedNeighboringLines(.git, .{ .read_size = 1, .is_test = true });
-    try testMergeConflictSameFileAutoresolvedNeighboringLines(.xit, .{ .read_size = 1, .is_test = true, .extra = .{
-        .chunk_opts = .{ .min_size = 1, .avg_size = 2, .max_size = 4, .normalization = .level1 },
-    } });
+    try testMergeConflictSameFileAutoresolvedNeighboringLines(.xit, .{ .read_size = 1, .is_test = true });
 
     // delete/modify conflict (target deletes, source modifies)
     try testMergeConflictModifyDelete(.git, .{ .read_size = 1, .is_test = true });
-    try testMergeConflictModifyDelete(.xit, .{ .read_size = 1, .is_test = true, .extra = .{
-        .chunk_opts = .{ .min_size = 1, .avg_size = 2, .max_size = 4, .normalization = .level1 },
-    } });
+    try testMergeConflictModifyDelete(.xit, .{ .read_size = 1, .is_test = true });
 
     // delete/modify conflict (target deletes, source modifies)
     try testMergeConflictDeleteModify(.git, .{ .read_size = 1, .is_test = true });
-    try testMergeConflictDeleteModify(.xit, .{ .read_size = 1, .is_test = true, .extra = .{
-        .chunk_opts = .{ .min_size = 1, .avg_size = 2, .max_size = 4, .normalization = .level1 },
-    } });
+    try testMergeConflictDeleteModify(.xit, .{ .read_size = 1, .is_test = true });
 
     // file/dir conflict (target has file, source has dir)
     try testMergeConflictFileDir(.git, .{ .read_size = 1, .is_test = true });
-    try testMergeConflictFileDir(.xit, .{ .read_size = 1, .is_test = true, .extra = .{
-        .chunk_opts = .{ .min_size = 1, .avg_size = 2, .max_size = 4, .normalization = .level1 },
-    } });
+    try testMergeConflictFileDir(.xit, .{ .read_size = 1, .is_test = true });
 
     // dir/file conflict (target has dir, source has file)
     try testMergeConflictDirFile(.git, .{ .read_size = 1, .is_test = true });
-    try testMergeConflictDirFile(.xit, .{ .read_size = 1, .is_test = true, .extra = .{
-        .chunk_opts = .{ .min_size = 1, .avg_size = 2, .max_size = 4, .normalization = .level1 },
-    } });
+    try testMergeConflictDirFile(.xit, .{ .read_size = 1, .is_test = true });
 }
 
 fn testMergeConflictSameFile(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOpts(repo_kind)) !void {

@@ -8,11 +8,11 @@ Git is famously bad at handling large, binary files, but most people can't artic
 
 The above issues were very straight-forward to solve in xit:
 
-1. When an object is added to xit, it immediately splits it into chunks using FastCDC, a content-defined chunking algorithm. By chunking files, they are immediately being deduplicated because only the chunks that changed need to be saved internally. This is pretty much what every backup program on the planet does, so there is no innovation going on here, but that won't stop me from pretending there is.
+1. When an object is added to xit, it immediately splits it into chunks using content-defined chunking. By chunking files, they are immediately being deduplicated because only the chunks that changed need to be saved internally. This is pretty much what every backup program on the planet does, so there is no innovation going on here, but that won't stop me from pretending there is.
 
-2. A chunk is only stored with compression if it helps. Each chunk record begins with a byte marking its compression type (if it is 0, the chunk is uncompressed; if it is 1, it is zlib-compressed; other algorithms can be accomodated later), followed by a checksum of the uncompressed data.
+2. A chunk is only stored with compression if it helps. Each chunk record begins with a byte marking its compression type (if it is 0, the chunk is uncompressed; if it is 1, it is zlib-compressed; other algorithms can be accomodated later), followed by the hash of the uncompressed data, which is checked whenever the chunk is read.
 
-Currently, the the max chunk size is 64k. It is likely that xit will eventually vary max chunk size based on the size of the file, so really large files can be stored with larger chunk sizes.
+Currently, the max chunk size is 64k for files under 1MB and 128k for larger ones. Those larger files are cut at the same places and hashed the same way as HuggingFace's Xet does it, so both end up with the same chunks.
 
 Chunk records are stored alongside the rest of the repository data in the append-only xitdb file at `.xit/db`. The database contains a map of chunk hash -> chunk record, so repeated chunks are only stored once. Storing chunk records and the objects that reference them in the same database makes each change a single atomic transaction.
 

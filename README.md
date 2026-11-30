@@ -24,7 +24,7 @@ You're looking at xit, a version control system. It's pronounced like "zit" (or 
   * currently shows log, status, config, and undo
   * [read more](docs/tui.md) about the TUI
 * store large/binary files efficiently
-  * uses a modern chunking algorithm (FastCDC) to deltify large files
+  * uses content-defined chunking to deltify large files
   * doesn't compress files that don't benefit from it
   * [read more](docs/chunk.md) about chunking
 * universal undo
