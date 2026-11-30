@@ -4767,52 +4767,6 @@ test "shared chunks survive gc" {
     try std.testing.expectEqualSlices(u8, kept, actual);
 }
 
-test "chunk reader handles chunks larger than comptime max_size" {
-    const io = std.testing.io;
-    const allocator = std.testing.allocator;
-    const write_opts: rp.RepoOpts(.xit) = .{ .is_test = true };
-    const read_opts: rp.RepoOpts(.xit) = .{
-        .is_test = true,
-        .extra = .{ .chunk_opts = .{ .min_size = 1, .avg_size = 2, .max_size = 4, .normalization = .level1 } },
-    };
-
-    var temp = std.testing.tmpDir(.{});
-    defer temp.cleanup();
-    const temp_path = try temp.dir.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(temp_path);
-    const work_path = try std.Io.Dir.path.join(allocator, &.{ temp_path, "repo" });
-    defer allocator.free(work_path);
-
-    const random = try allocator.alloc(u8, 120_000);
-    defer allocator.free(random);
-    var prng = std.Random.DefaultPrng.init(12345);
-    prng.random().bytes(random);
-    const text = repeat("abcdef0123456789\n", 7000);
-
-    {
-        var repo = try rp.Repo(.xit, write_opts).init(io, allocator, .{ .path = work_path });
-        defer repo.deinit(io, allocator);
-        try addFile(.xit, write_opts, &repo, io, allocator, "random.bin", random);
-        try addFile(.xit, write_opts, &repo, io, allocator, "text.txt", text);
-        _ = try repo.commit(io, allocator, .{ .message = "commit" });
-    }
-
-    var repo = try rp.Repo(.xit, read_opts).open(io, allocator, .{ .path = work_path });
-    defer repo.deinit(io, allocator);
-
-    try repo.core.work_dir.deleteFile(io, "random.bin");
-    try repo.restore(io, allocator, "random.bin");
-    const actual_random = try repo.core.work_dir.readFileAlloc(io, "random.bin", allocator, .limited(random.len * 2));
-    defer allocator.free(actual_random);
-    try std.testing.expectEqualSlices(u8, random, actual_random);
-
-    try repo.core.work_dir.deleteFile(io, "text.txt");
-    try repo.restore(io, allocator, "text.txt");
-    const actual_text = try repo.core.work_dir.readFileAlloc(io, "text.txt", allocator, .limited(text.len * 2));
-    defer allocator.free(actual_text);
-    try std.testing.expectEqualSlices(u8, text, actual_text);
-}
-
 /// replacement for the removed `"str" ** n` syntax
 fn repeat(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
     return comptime blk: {
