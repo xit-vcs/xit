@@ -1,7 +1,8 @@
 //! garbage collection for the xit backend. objects that can't be reached
 //! from the supplied roots, HEAD, refs, the index, or in-progress merge heads
-//! are removed, chunks that no live object references are removed, and the
-//! database is compacted, discarding all transaction history.
+//! are removed, chunks that no live object references are removed, segments
+//! with dead space are rewritten, and the database is compacted, discarding
+//! all transaction history.
 
 const std = @import("std");
 const rp = @import("./repo.zig");
@@ -22,6 +23,9 @@ pub fn GarbageCollectOptions(comptime hash_kind: hash.HashKind) type {
 pub const GcResult = struct {
     size_before: u64,
     size_after: u64,
+    // the size of old segments that another open repo kept from being
+    // deleted, which a later gc deletes
+    size_waiting: u64,
 };
 
 // the sets of live things found while pruning grow with the repository, so
@@ -229,14 +233,18 @@ fn findLiveEdits(
 // the new repo db, ready to be renamed over "db"
 const db_new_name = "db.gc";
 
-// removes dead objects, snapshots, patch data, and chunks from the moment being written.
-// their records still take up space until compactDatabase runs afterwards.
+// removes dead objects, snapshots, patch data, and chunks from the moment being
+// written, and rewrites the segments with dead space. records in the db
+// still take up space until compactDatabase runs afterwards. the segments
+// given up are appended to `old_segments`, and must outlive every moment and
+// open repo that refers to them.
 pub fn prune(
     comptime repo_opts: rp.RepoOpts(.xit),
     state: rp.Repo(.xit, repo_opts).State(.read_write),
     io: std.Io,
     allocator: std.mem.Allocator,
     extra_roots: []const [hash.hexLen(repo_opts.hash)]u8,
+    old_segments: *std.ArrayList(chunk.Segment),
     progress_ctx_maybe: ?repo_opts.ProgressCtx,
 ) !void {
     const sets_file = try fs.createTempFile(io, state.core.repo_dir, state.core.temp_path);
@@ -251,10 +259,11 @@ pub fn prune(
         io: std.Io,
         allocator: std.mem.Allocator,
         extra_roots: []const [hash.hexLen(repo_opts.hash)]u8,
+        old_segments: *std.ArrayList(chunk.Segment),
         progress_ctx_maybe: ?repo_opts.ProgressCtx,
 
         pub fn run(ctx: @This(), cursor: *SetsDb(repo_opts).Cursor(.read_write)) !void {
-            try pruneWithSets(repo_opts, ctx.state, ctx.io, ctx.allocator, ctx.extra_roots, cursor.*, ctx.progress_ctx_maybe);
+            try pruneWithSets(repo_opts, ctx.state, ctx.io, ctx.allocator, ctx.extra_roots, cursor.*, ctx.old_segments, ctx.progress_ctx_maybe);
         }
     };
     try sets_db.runContext(Ctx{
@@ -262,6 +271,7 @@ pub fn prune(
         .io = io,
         .allocator = allocator,
         .extra_roots = extra_roots,
+        .old_segments = old_segments,
         .progress_ctx_maybe = progress_ctx_maybe,
     });
 }
@@ -273,6 +283,7 @@ fn pruneWithSets(
     allocator: std.mem.Allocator,
     extra_roots: []const [hash.hexLen(repo_opts.hash)]u8,
     sets_cursor: SetsDb(repo_opts).Cursor(.read_write),
+    old_segments: *std.ArrayList(chunk.Segment),
     progress_ctx_maybe: ?repo_opts.ProgressCtx,
 ) !void {
     const patch = @import("./patch.zig");
@@ -316,9 +327,10 @@ fn pruneWithSets(
     // because entries can't be removed while the map is being iterated.
     // writing copies the map, so the cursor keeps seeing every entry.
 
+    const dead_chunks = try SetsDb(repo_opts).HashSet(.read_write).init(try sets.putCursor(hash.hashInt(repo_opts.hash, "dead-chunks")));
     // temporary old chunk layout support
     const referenced_positions = try SetsDb(repo_opts).HashSet(.read_write).init(try sets.putCursor(hash.hashInt(repo_opts.hash, "referenced-positions")));
-    try pruneObjects(repo_opts, state, io, live_oids, referenced_positions, progress_ctx_maybe);
+    try pruneObjects(repo_opts, state, io, live_oids, dead_chunks, referenced_positions, progress_ctx_maybe);
     try pruneOidMap(repo_opts, state, io, patches, "patch-id->edit-list", progress_ctx_maybe);
     try pruneOidMap(repo_opts, state, io, edits, "edit-id->edit", progress_ctx_maybe);
 
@@ -327,8 +339,34 @@ fn pruneWithSets(
     try pruneOidMap(repo_opts, state, io, live_oids, "commit-id->snapshot", progress_ctx_maybe);
     try pruneOidMap(repo_opts, state, io, live_oids, patch.COMMIT_ID_TO_STATS_KEY, progress_ctx_maybe);
 
-    // temporary old chunk layout support: records no live object points at are
-    // removed. chunks in segments are kept, since segments aren't reclaimed yet.
+    // a dead object's chunk loses its entry unless a live object names it
+    // too. the live objects are only gone over once every dead one has been,
+    // since one may come before a dead object it shares a chunk with. a
+    // segment that loses an entry is rewritten, so rather than kept exact,
+    // its count is removed, which reads as zero.
+    var dead_chunk_iter = try dead_chunks.iterator();
+    if (try dead_chunk_iter.next() != null) {
+        if (try state.extra.moment.getCursor(hash.hashInt(repo_opts.hash, "object-id->content"))) |objects_cursor| {
+            var objects_iter = try (try DB.CountedHashMap(.read_only).init(objects_cursor)).iterator();
+            while (try objects_iter.next()) |*entry_cursor| try chunk.updateChunkKeys(repo_opts, (try entry_cursor.readKeyValuePair()).value_cursor, dead_chunks, .remove);
+        }
+        var shrunk: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+        defer shrunk.deinit(allocator);
+        const chunk_map = try DB.CountedHashMap(.read_write).init(try state.extra.moment.putCursor(hash.hashInt(repo_opts.hash, "chunk-hash->segment-offset")));
+        var iter = try dead_chunks.iterator();
+        while (try iter.next()) |*entry_cursor| {
+            const chunk_key = (try entry_cursor.readKeyValuePair()).hash;
+            const location = try (try chunk_map.getCursor(chunk_key) orelse continue).readUint();
+            _ = try chunk_map.remove(chunk_key);
+            try shrunk.put(allocator, @intCast(location >> 32), {});
+        }
+        if (shrunk.count() > 0) {
+            const counts = try DB.HashMap(.read_write).init(try state.extra.moment.putCursor(hash.hashInt(repo_opts.hash, "segment->record-bytes")));
+            for (shrunk.keys()) |number| _ = try counts.remove(number);
+        }
+    }
+
+    // temporary old chunk layout support: records no live object points at are removed
     if (try state.extra.moment.getCursor(hash.hashInt(repo_opts.hash, "chunk-hash->record"))) |old_chunk_map_cursor| {
         const old_chunk_map = try DB.CountedHashMap(.read_only).init(old_chunk_map_cursor);
         const new_chunk_map_cursor = try state.extra.moment.putCursor(hash.hashInt(repo_opts.hash, "chunk-hash->record"));
@@ -346,6 +384,90 @@ fn pruneWithSets(
     }
 
     try report(repo_opts, io, progress_ctx_maybe, .{ .end = .pruning_database });
+
+    // the named records of every segment with dead space are copied to the
+    // end of the highest-numbered segment. a segment's count says whether it
+    // has dead space, so nothing is walked or read when none has. without the
+    // reader lock, an old segment could never be deleted.
+    if (state.core.reader_lock_file == null) return;
+    const segments = &state.core.segment_files;
+    const repo_dir = state.core.repo_dir;
+    const listed = try chunk.listSegments(io, allocator, repo_dir);
+    defer allocator.free(listed);
+    var to_copy: u64 = 0;
+    for (listed) |segment| {
+        const count = if (try state.extra.moment.cursor.readPath(void, &.{ .{ .hash_map_get = .{ .value = hash.hashInt(repo_opts.hash, "segment->record-bytes") } }, .{ .hash_map_get = .{ .value = segment.number } } })) |cursor| try cursor.readUint() else 0;
+        if (count > segment.size) return error.WrongSegmentCount;
+        if (count == segment.size) continue;
+        try old_segments.append(allocator, segment);
+        to_copy += segment.size;
+    }
+    if (old_segments.items.len == 0) return;
+
+    // copies go after the highest-numbered segment's last record, or start
+    // the next segment when it is given up too, since its number can't be.
+    // that segment exists before any old one can be deleted, even when
+    // nothing is copied.
+    const highest = listed[listed.len - 1].number;
+    const destination = if (old_segments.items[old_segments.items.len - 1].number == highest) try std.math.add(u32, highest, 1) else highest;
+    _ = try chunk.segmentFile(segments, io, repo_dir, destination, true);
+    segments.highest = destination;
+
+    try report(repo_opts, io, progress_ctx_maybe, .{ .start = .{ .kind = .rewriting_segments, .estimated_total_items = @intCast(to_copy) } });
+
+    // every record the map names in a segment given up is copied, whatever
+    // the counts say, so deleting the segment can't lose one. they are
+    // copied in order of location so neighbours stay together, each keyed by
+    // its location followed by the chunk key it is named by.
+    const moved = try SetsDb(repo_opts).SortedSet(.read_write).init(try sets.putCursor(hash.hashInt(repo_opts.hash, "moved-records")));
+    const chunk_map = try DB.CountedHashMap(.read_write).init(try state.extra.moment.putCursor(hash.hashInt(repo_opts.hash, "chunk-hash->segment-offset")));
+    var chunk_iter = try chunk_map.readOnly().iterator();
+    while (try chunk_iter.next()) |*entry_cursor| {
+        const kv_pair = try entry_cursor.readKeyValuePair();
+        const location = try kv_pair.value_cursor.readUint();
+        if (std.sort.binarySearch(chunk.Segment, old_segments.items, @as(u32, @intCast(location >> 32)), struct {
+            fn order(number: u32, segment: chunk.Segment) std.math.Order {
+                return std.math.order(number, segment.number);
+            }
+        }.order) == null) continue;
+        var key: [@sizeOf(u64) + hash.byteLen(repo_opts.hash)]u8 = undefined;
+        std.mem.writeInt(u64, key[0..@sizeOf(u64)], location, .big);
+        std.mem.writeInt(hash.HashInt(repo_opts.hash), key[@sizeOf(u64)..], kv_pair.hash, .big);
+        try moved.put(&key);
+    }
+
+    const buffer = try allocator.create([chunk.max_record_len]u8);
+    defer allocator.destroy(buffer);
+    // progress is reported once per MiB copied
+    const report_every = 1024 * 1024;
+    var copied: u64 = 0;
+    var tail: ?chunk.Tail = null;
+    var records = try moved.iterator();
+    while (try records.next()) |cursor| {
+        var key: [@sizeOf(u64) + hash.byteLen(repo_opts.hash)]u8 = undefined;
+        _ = try (try cursor.readKeyValuePair()).key_cursor.readBytes(&key);
+        const location = std.mem.readInt(u64, key[0..@sizeOf(u64)], .big);
+        const record, const chunk_key = try chunk.readSegmentRecord(repo_opts, segments, io, repo_dir, location, buffer);
+
+        // the record must hold the hash of the entry it was found under, or
+        // the copy would be filed under another chunk
+        if (chunk_key != std.mem.readInt(hash.HashInt(repo_opts.hash), key[@sizeOf(u64)..], .big)) return error.WrongChunkHash;
+        try chunk_map.put(chunk_key, .{ .uint = try chunk.appendRecord(repo_opts, state, io, allocator, &tail, record) });
+
+        copied += record.len;
+        if (copied / report_every != (copied - record.len) / report_every) {
+            try report(repo_opts, io, progress_ctx_maybe, .{ .complete_total = .{ .kind = .rewriting_segments, .count = @intCast(copied) } });
+        }
+    }
+    if (tail) |appended| try chunk.addRecordBytes(repo_opts, state, appended.number, appended.uncounted);
+
+    // the copies must be durable before the transaction pointing at them commits
+    try chunk.syncSegment(segments, io);
+    try report(repo_opts, io, progress_ctx_maybe, .{ .complete_total = .{ .kind = .rewriting_segments, .count = @intCast(copied) } });
+    try report(repo_opts, io, progress_ctx_maybe, .{ .end = .rewriting_segments });
+
+    const old_counts = try DB.HashMap(.read_write).init(try state.extra.moment.putCursor(hash.hashInt(repo_opts.hash, "segment->record-bytes")));
+    for (old_segments.items) |segment| _ = try old_counts.remove(segment.number);
 }
 
 // replaces the repo's database with a copy of its latest moment, reclaiming
@@ -549,13 +671,14 @@ fn includeLiveOid(
     if (walk) try pending.append(allocator, oid.*);
 }
 
-// removes dead objects, and collects the position of every chunk record a
-// live one points at, in one pass over the object map
+// removes dead objects, and collects every chunk a dead one names, in one
+// pass over the object map
 fn pruneObjects(
     comptime repo_opts: rp.RepoOpts(.xit),
     state: rp.Repo(.xit, repo_opts).State(.read_write),
     io: std.Io,
     live_oids: SetsDb(repo_opts).HashSet(.read_write),
+    dead_chunks: SetsDb(repo_opts).HashSet(.read_write),
     referenced_positions: SetsDb(repo_opts).HashSet(.read_write),
     progress_ctx_maybe: ?repo_opts.ProgressCtx,
 ) !void {
@@ -570,6 +693,7 @@ fn pruneObjects(
         const kv_pair = try entry_cursor.readKeyValuePair();
         try report(repo_opts, io, progress_ctx_maybe, .{ .complete_one = .pruning_database });
         if (try live_oids.getSlot(kv_pair.hash) == null) {
+            try chunk.updateChunkKeys(repo_opts, kv_pair.value_cursor, dead_chunks, .put);
             _ = try new_map.remove(kv_pair.hash);
             continue;
         }

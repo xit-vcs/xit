@@ -40,8 +40,8 @@
 //! process finds that segment by listing .xit/segments once, then moves on
 //! while a higher-numbered one exists, so the db holds no state about it and a
 //! moment made from an older one, as undo makes, needs no care. segment numbers
-//! are never reused, so gc must keep the highest-numbered segment even when
-//! nothing in it is live. chunk-hash->segment-offset maps the hash of a
+//! are never reused, so the highest-numbered segment may only be deleted once
+//! a higher one exists. chunk-hash->segment-offset maps the hash of a
 //! chunk in a segment to the location of its record: a segment number in the
 //! upper 32 bits and an offset in that segment's file in the lower 32. it is
 //! how a reader finds a chunk and why an identical chunk is stored once, so an
@@ -49,6 +49,21 @@
 //! many of the chunk hash's leading bytes as the repo's hashes are wide. a
 //! moment made from an older one has the older map, so a chunk stored by a
 //! moment it undid may be stored again.
+//!
+//! segment->record-bytes maps a segment number to the bytes of the records in
+//! that segment that chunk-hash->segment-offset names, each counted with its
+//! u32 size. a missing entry is zero. it changes in the same transaction as
+//! the map it describes, so undo and failed transactions keep the two in step,
+//! and a segment is treated as having dead space when its file is longer than
+//! its count, whatever left it there. a count can fall short of the records
+//! named, since gc zeroes a segment's count when it removes an entry there
+//! rather than subtract from it. such a segment is rewritten, which sets the
+//! count right. it is keyed by the segment number itself.
+//!
+//! a segment that gc has copied the named records out of can only be deleted
+//! once the compacted db no longer refers to it and no other repo is open,
+//! since one opened earlier may read through an older moment: every repo holds
+//! .xit/reader-lock shared, and gc deletes only if it can take it exclusively.
 //!
 //! how objects are written: boundaries are chosen from the content, so an edit
 //! only disturbs the chunks around it. a gear hash rolls over the bytes,
@@ -74,7 +89,8 @@
 //! repos written before segments keep multi-chunk objects as a list, whose
 //! first element is a blob of (u32 record size, u64 end offset) entries and
 //! whose other elements are slots pointing at records in chunk-hash->record.
-//! they are still read (temporary old chunk layout support).
+//! they are still read, and one written again is stored anew, since its new
+//! chunks are already in segments (temporary old chunk layout support).
 
 const std = @import("std");
 const hash = @import("./hash.zig");
@@ -333,8 +349,12 @@ pub const SegmentFiles = struct {
     // the highest segment number known to exist, listed from the directory when
     // first needed. it can be behind the directory, since another process may
     // have started a segment, but never ahead of it, since segment numbers are
-    // never reused and the highest-numbered segment is never deleted.
+    // never reused, no other repo's gc deletes while this one is open, and
+    // this one's gc only deletes segments below the one it sets this to.
     highest: ?u32 = null,
+    // the bytes that may still be appended, set by a host that limits the
+    // repo's size, since it can only check the size between objects
+    append_limit: ?u64 = null,
 
     const Handle = struct {
         number: u32,
@@ -348,7 +368,7 @@ pub const SegmentFiles = struct {
 
 // the open handle of a segment file, opening it if needed, and creating it
 // when `create` is set
-fn segmentFile(segments: *SegmentFiles, io: std.Io, repo_dir: std.Io.Dir, number: u32, create: bool) !std.Io.File {
+pub fn segmentFile(segments: *SegmentFiles, io: std.Io, repo_dir: std.Io.Dir, number: u32, create: bool) !std.Io.File {
     for (segments.handles, 0..) |handle_maybe, index| {
         const handle = handle_maybe orelse break;
         if (handle.number != number) continue;
@@ -397,6 +417,66 @@ pub fn syncSegment(segments: *SegmentFiles, io: std.Io) !void {
     }
     // a handle is synced before it is replaced, so the unsynced segment is always open
     unreachable;
+}
+
+// the segment records are appended to, the end of its file, and the bytes
+// appended to it that its count doesn't include yet
+pub const Tail = struct {
+    number: u32,
+    end: u64,
+    uncounted: u64 = 0,
+};
+
+// append `record`, which starts with its size, at the tail, and return its
+// location. a null tail is found first. the bytes appended are counted when
+// the next segment is started, so the caller counts the tail's with
+// addRecordBytes at the end.
+pub fn appendRecord(
+    comptime repo_opts: rp.RepoOpts(.xit),
+    state: rp.Repo(.xit, repo_opts).State(.read_write),
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    tail_maybe: *?Tail,
+    record: []const u8,
+) !u64 {
+    const segments = &state.core.segment_files;
+    const repo_dir = state.core.repo_dir;
+    if (segments.append_limit) |*left| {
+        if (record.len > left.*) return error.RepoTooLarge;
+        left.* -= record.len;
+    }
+    var tail = tail_maybe.* orelse found: {
+        var number = segments.highest orelse listed: {
+            const list = try listSegments(io, allocator, repo_dir);
+            defer allocator.free(list);
+            break :listed if (list.len == 0) 0 else list[list.len - 1].number;
+        };
+        while (segmentFile(segments, io, repo_dir, try std.math.add(u32, number, 1), false)) |_| number += 1 else |err| if (err != error.FileNotFound) return err;
+        break :found Tail{ .number = number, .end = try (try segmentFile(segments, io, repo_dir, number, true)).length(io) };
+    };
+
+    // a record that doesn't fit starts the next segment, and the full one is synced
+    if (tail.end + record.len > segment_max_size) {
+        try syncSegment(segments, io);
+        if (tail.uncounted > 0) try addRecordBytes(repo_opts, state, tail.number, tail.uncounted);
+        tail = .{ .number = try std.math.add(u32, tail.number, 1), .end = 0 };
+    }
+
+    const file = try segmentFile(segments, io, repo_dir, tail.number, true);
+    segments.highest = tail.number;
+    try file.writePositionalAll(io, record, tail.end);
+    segments.unsynced = tail.number;
+    tail_maybe.* = .{ .number = tail.number, .end = tail.end + record.len, .uncounted = tail.uncounted + record.len };
+    return @as(u64, tail.number) << 32 | tail.end;
+}
+
+// add `bytes` to a segment's count of named record bytes. a count that falls
+// short only makes the segment look like it has dead space, and rewriting it
+// sets the count right.
+pub fn addRecordBytes(comptime repo_opts: rp.RepoOpts(.xit), state: rp.Repo(.xit, repo_opts).State(.read_write), number: u32, bytes: u64) !void {
+    const counts = try rp.Repo(.xit, repo_opts).DB.HashMap(.read_write).init(try state.extra.moment.putCursor(hash.hashInt(repo_opts.hash, "segment->record-bytes")));
+    const count = if (try counts.getCursor(number)) |cursor| try cursor.readUint() else 0;
+    try counts.put(number, .{ .uint = try std.math.add(u64, count, bytes) });
 }
 
 // compress `chunk` into `buffer` when asked to and that saves more than 1/16
@@ -475,10 +555,8 @@ pub fn writeChunks(
     if (inline_chunk_maybe == null) {
         const index_map = try DB.CountedHashMap(.read_write).init(try state.extra.moment.putCursor(hash.hashInt(repo_opts.hash, "chunk-hash->segment-offset")));
 
-        // the segment appended to and the end of its file, found when the
-        // first new chunk is
-        var number: u32 = 0;
-        var end_maybe: ?u64 = null;
+        // found when the first new chunk is
+        var tail_maybe: ?Tail = null;
 
         var end_offset: u64 = 0;
         var skip_limit: u32 = 0;
@@ -511,48 +589,14 @@ pub fn writeChunks(
                 value_buffer[record_size_len] = @backingInt(kind);
                 @memcpy(value_buffer[record_size_len + @sizeOf(CompressKind) ..][0..chunk_hash.len], &chunk_hash);
                 const record = value_buffer[0 .. record_size_len + record_len];
-
-                // records go at the end of the highest-numbered segment. the
-                // directory is listed once per process, and the number found
-                // is moved past segments another process started since.
-                var end = end_maybe orelse found: {
-                    number = segments.highest orelse listed: {
-                        var segments_dir = state.core.repo_dir.openDir(io, "segments", .{ .iterate = true }) catch |err| switch (err) {
-                            error.FileNotFound => break :listed 0,
-                            else => |e| return e,
-                        };
-                        defer segments_dir.close(io);
-                        var highest: u32 = 0;
-                        var listing = segments_dir.iterate();
-                        while (try listing.next(io)) |entry| {
-                            if (std.mem.findNone(u8, entry.name, "0123456789") != null) continue;
-                            highest = @max(highest, std.fmt.parseInt(u32, entry.name, 10) catch continue);
-                        }
-                        break :listed highest;
-                    };
-                    while (segmentFile(segments, io, state.core.repo_dir, try std.math.add(u32, number, 1), false)) |_| number += 1 else |err| if (err != error.FileNotFound) return err;
-                    break :found try (try segmentFile(segments, io, state.core.repo_dir, number, true)).length(io);
-                };
-
-                // a record that doesn't fit starts the next segment, and the full one is synced
-                if (end + record.len > segment_max_size) {
-                    try syncSegment(segments, io);
-                    number = try std.math.add(u32, number, 1);
-                    end = 0;
-                }
-
-                const file = try segmentFile(segments, io, state.core.repo_dir, number, true);
-                segments.highest = number;
-                try file.writePositionalAll(io, record, end);
-                segments.unsynced = number;
-                try index_map.put(chunk_hash_int, .{ .uint = @as(u64, number) << 32 | end });
-                end_maybe = end + record.len;
+                try index_map.put(chunk_hash_int, .{ .uint = try appendRecord(repo_opts, state, io, allocator, &tail_maybe, record) });
             }
 
             end_offset += chunk.len;
             try entries.writer.writeAll(&chunk_hash);
             try entries.writer.writeInt(u64, end_offset, .big);
         }
+        if (tail_maybe) |tail| try addRecordBytes(repo_opts, state, tail.number, tail.uncounted);
 
         // not only when this call appended, so chunks that a failed bulk
         // write left unsynced can't be committed that way
@@ -566,7 +610,9 @@ pub fn writeChunks(
     // writes all of its trees, so rewriting them would grow the database each time.
     if (try state.extra.moment.getCursor(hash.hashInt(repo_opts.hash, "object-id->content"))) |existing_cursor| {
         const existing = try DB.CountedHashMap(.read_only).init(existing_cursor);
-        if (try existing.getCursor(object_hash) != null) return;
+        // temporary old chunk layout support: an old object is replaced, since
+        // the chunks just stored must be named or gc would never find them dead
+        if (try existing.getCursor(object_hash)) |cursor| if ((try cursor.slot()).tag != .array_list) return;
     }
 
     const object_map_cursor = try state.extra.moment.putCursor(hash.hashInt(repo_opts.hash, "object-id->content"));
@@ -585,6 +631,115 @@ pub fn writeChunks(
     }
 
     try object_map.put(object_hash, .{ .bytes = entries.written() });
+}
+
+// put the map key of each chunk in segments that an object's content names
+// into `set`, or remove it from `set`. only a multi-chunk object names any,
+// and its entries are read a few at a time, since a huge object has many.
+pub fn updateChunkKeys(
+    comptime repo_opts: rp.RepoOpts(.xit),
+    content_cursor: rp.Repo(.xit, repo_opts).DB.Cursor(.read_only),
+    set: anytype,
+    comptime change: enum { put, remove },
+) !void {
+    const slot = try content_cursor.slot();
+    if (slot.tag != .bytes or slot.full) return;
+    var cursor = content_cursor;
+    var buffer: [segment_entry_size * 64]u8 = undefined;
+    var reader = try cursor.reader(&buffer);
+    if (reader.size % segment_entry_size != 0) return error.WrongChunkInfoSize;
+    while (reader.logicalPos() < reader.size) {
+        const entry = try reader.interface.takeArray(segment_entry_size);
+        const key = hash.bytesToInt(repo_opts.hash, entry[0..comptime hash.byteLen(repo_opts.hash)]);
+        switch (change) {
+            .put => try set.put(key, .{ .uint = 1 }),
+            .remove => _ = try set.remove(key),
+        }
+    }
+}
+
+// a segment file's number and size
+pub const Segment = struct {
+    number: u32,
+    size: u64,
+};
+
+// the segment files in number order. there is one per segment_max_size bytes
+// stored, so they are few enough to hold. a name with a leading zero is
+// skipped, since it isn't the file its number names.
+pub fn listSegments(io: std.Io, allocator: std.mem.Allocator, repo_dir: std.Io.Dir) ![]Segment {
+    var segments_dir = repo_dir.openDir(io, "segments", .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => |e| return e,
+    };
+    defer segments_dir.close(io);
+    var list: std.ArrayList(Segment) = .empty;
+    errdefer list.deinit(allocator);
+    var listing = segments_dir.iterate();
+    while (try listing.next(io)) |entry| {
+        if (std.mem.findNone(u8, entry.name, "0123456789") != null or (entry.name.len > 1 and entry.name[0] == '0')) continue;
+        const number = std.fmt.parseInt(u32, entry.name, 10) catch continue;
+        try list.append(allocator, .{ .number = number, .size = (try segments_dir.statFile(io, entry.name, .{})).size });
+    }
+    std.mem.sortUnstable(Segment, list.items, {}, struct {
+        fn lessThan(_: void, a: Segment, b: Segment) bool {
+            return a.number < b.number;
+        }
+    }.lessThan);
+    return try list.toOwnedSlice(allocator);
+}
+
+// the total size of the segment files
+pub fn segmentsSize(io: std.Io, allocator: std.mem.Allocator, repo_dir: std.Io.Dir) !u64 {
+    const list = try listSegments(io, allocator, repo_dir);
+    defer allocator.free(list);
+    var total: u64 = 0;
+    for (list) |segment| total += segment.size;
+    return total;
+}
+
+// the longest a record in a segment can be, its size included
+pub const max_record_len = record_size_len + chunk_record_header_size + large_chunk_sizes.max_size;
+
+// the length of the record at `location`, its size included
+pub fn segmentRecordLength(segments: *SegmentFiles, io: std.Io, repo_dir: std.Io.Dir, location: u64) !u64 {
+    const file = try segmentFile(segments, io, repo_dir, @intCast(location >> 32), false);
+    var size: [record_size_len]u8 = undefined;
+    if (try file.readPositionalAll(io, &size, location & std.math.maxInt(u32)) != size.len) return error.WrongChunkSize;
+    const record_len = record_size_len + @as(u64, std.mem.readInt(u32, &size, .big));
+    if (record_len < record_size_len + chunk_record_header_size or record_len > max_record_len) return error.WrongChunkSize;
+    return record_len;
+}
+
+// read the record at `location`, its size included, into `buffer`, and
+// return it with the map key of the chunk hash it holds
+pub fn readSegmentRecord(
+    comptime repo_opts: rp.RepoOpts(.xit),
+    segments: *SegmentFiles,
+    io: std.Io,
+    repo_dir: std.Io.Dir,
+    location: u64,
+    buffer: *[max_record_len]u8,
+) !struct { []const u8, hash.HashInt(repo_opts.hash) } {
+    const record = buffer[0..try segmentRecordLength(segments, io, repo_dir, location)];
+    const file = try segmentFile(segments, io, repo_dir, @intCast(location >> 32), false);
+    if (try file.readPositionalAll(io, record, location & std.math.maxInt(u32)) != record.len) return error.WrongChunkSize;
+    return .{ record, hash.bytesToInt(repo_opts.hash, record[record_size_len + @sizeOf(CompressKind) ..][0..comptime hash.byteLen(repo_opts.hash)]) };
+}
+
+// delete segment files. the handles are only a cache, so all of them are
+// closed first.
+pub fn deleteSegments(segments: *SegmentFiles, io: std.Io, repo_dir: std.Io.Dir, old: []const Segment) !void {
+    try syncSegment(segments, io);
+    segments.deinit(io);
+    segments.handles = @splat(null);
+    for (old) |segment| {
+        var path_buffer: [32]u8 = undefined;
+        repo_dir.deleteFile(io, try std.mem.print(&path_buffer, "segments/{d}", .{segment.number})) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| return e,
+        };
+    }
 }
 
 // check a chunk record against the expected size and its chunk hash, and

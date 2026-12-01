@@ -34,6 +34,7 @@ pub const ProgressKind = enum {
     receiving_bytes,
     pruning_database,
     compacting_database,
+    rewriting_segments,
 };
 
 pub const ProgressEvent = union(enum) {
@@ -166,6 +167,9 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                 db_file: std.Io.File,
                 db: DB,
                 segment_files: chunk.SegmentFiles = .{},
+                /// held shared while the repo is open (see src/chunk.zig).
+                /// null when it can't be taken, as where files can't be locked.
+                reader_lock_file: ?std.Io.File,
 
                 /// used by read-only fns to get a moment without starting a transaction
                 pub fn latestMoment(self: *@This()) !DB.HashMap(.read_only) {
@@ -318,6 +322,9 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                     return self;
                 },
                 .xit => {
+                    const reader_lock_file = try repo_dir.createFile(io, "reader-lock", .{ .lock = .shared });
+                    errdefer reader_lock_file.close(io);
+
                     // create the db file
                     const db_file = try repo_dir.createFile(io, "db", .{ .exclusive = true, .lock = .none, .read = true });
                     errdefer db_file.close(io);
@@ -339,6 +346,7 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                             .global_config_path = global_config_path,
                             .temp_path = temp_path,
                             .db_file = db_file,
+                            .reader_lock_file = reader_lock_file,
                             .db = try DB.init(io, .{
                                 .file = db_file,
                                 .buffer = buffer_ptr,
@@ -459,6 +467,16 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                         else => |e| return e,
                     }
 
+                    // taken before the db is opened, so a gc deleting
+                    // segments finishes first (see src/chunk.zig). where it
+                    // can't be created it is opened if it exists, and the
+                    // repo goes without it otherwise.
+                    const reader_lock_file = repo_dir.createFile(io, "reader-lock", .{ .truncate = false, .lock = .shared }) catch |err| switch (err) {
+                        error.AccessDenied, error.PermissionDenied, error.FileLocksUnsupported => repo_dir.openFile(io, "reader-lock", .{ .lock = .shared }) catch null,
+                        else => |e| return e,
+                    };
+                    errdefer if (reader_lock_file) |file| file.close(io);
+
                     var db_file = repo_dir.openFile(io, "db", .{ .mode = .read_write, .lock = .none }) catch |err| switch (err) {
                         error.FileNotFound => return error.RepoNotFound,
                         else => |e| return e,
@@ -475,6 +493,7 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                             .global_config_path = global_config_path,
                             .temp_path = temp_path,
                             .db_file = db_file,
+                            .reader_lock_file = reader_lock_file,
                             .db = if (repo_opts.extra.init_db) blk: {
                                 const buffer_ptr = try allocator.create(std.Io.Writer.Allocating);
                                 errdefer allocator.destroy(buffer_ptr);
@@ -571,6 +590,7 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                     if (self.core.temp_path) |path| allocator.free(path);
                     self.core.db_file.close(io);
                     self.core.segment_files.deinit(io);
+                    if (self.core.reader_lock_file) |file| file.close(io);
                     if (DB != void) {
                         self.core.db.core.memory.buffer.deinit();
                         allocator.destroy(self.core.db.core.memory.buffer);
@@ -1861,11 +1881,12 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                 allocator: std.mem.Allocator,
                 extra_roots: []const [hash.hexLen(repo_opts.hash)]u8,
                 progress_ctx_maybe: ?repo_opts.ProgressCtx,
+                old_segments: *std.ArrayList(chunk.Segment),
 
                 pub fn run(ctx: @This(), cursor: *DB.Cursor(.read_write)) !void {
                     var moment = try DB.HashMap(.read_write).init(cursor.*);
                     const state = State(.read_write){ .core = ctx.core, .extra = .{ .moment = &moment } };
-                    try gc.prune(repo_opts, state, ctx.io, ctx.allocator, ctx.extra_roots, ctx.progress_ctx_maybe);
+                    try gc.prune(repo_opts, state, ctx.io, ctx.allocator, ctx.extra_roots, ctx.old_segments, ctx.progress_ctx_maybe);
                     try un.write(repo_opts, state, std.Io.Timestamp.now(ctx.io, .real).toSeconds(), .{ .gc = .{} });
                 }
             };
@@ -1876,17 +1897,46 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
             try self.core.db_file.lock(io, .exclusive);
             defer self.core.db_file.unlock(io);
 
-            const size_before = try self.core.db_file.length(io);
+            const size_before = try self.core.db_file.length(io) + try chunk.segmentsSize(io, allocator, self.core.repo_dir);
 
+            var old_segments: std.ArrayList(chunk.Segment) = .empty;
+            defer old_segments.deinit(allocator);
             const history = try DB.ArrayList(.read_write).init(self.core.db.rootCursor());
             try history.appendContext(
                 .{ .slot = try history.getSlot(-1) },
-                Ctx{ .core = &self.core, .io = io, .allocator = allocator, .extra_roots = options.extra_roots, .progress_ctx_maybe = progress_ctx_maybe },
+                Ctx{ .core = &self.core, .io = io, .allocator = allocator, .extra_roots = options.extra_roots, .progress_ctx_maybe = progress_ctx_maybe, .old_segments = &old_segments },
             );
+            const db_size = try gc.compactDatabase(repo_opts, self, io, allocator, progress_ctx_maybe);
+
+            // the old segments are deleted only if no other repo is open (see
+            // src/chunk.zig). turning the lock exclusive in place isn't
+            // atomic everywhere, so it is given up and tried exclusively.
+            var size_waiting: u64 = 0;
+            if (old_segments.items.len > 0) if (self.core.reader_lock_file) |file| {
+                file.unlock(io);
+                // a handle that doesn't hold the lock shared mustn't look like it does
+                if (file.tryLock(io, .exclusive) catch false) {
+                    const deleted = chunk.deleteSegments(&self.core.segment_files, io, self.core.repo_dir, old_segments.items);
+                    file.downgradeLock(io) catch |err| {
+                        file.close(io);
+                        self.core.reader_lock_file = null;
+                        return err;
+                    };
+                    try deleted;
+                } else {
+                    file.lock(io, .shared) catch |err| {
+                        file.close(io);
+                        self.core.reader_lock_file = null;
+                        return err;
+                    };
+                    for (old_segments.items) |segment| size_waiting += segment.size;
+                }
+            };
 
             return .{
                 .size_before = size_before,
-                .size_after = try gc.compactDatabase(repo_opts, self, io, allocator, progress_ctx_maybe),
+                .size_after = db_size + try chunk.segmentsSize(io, allocator, self.core.repo_dir),
+                .size_waiting = size_waiting,
             };
         }
     };

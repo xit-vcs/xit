@@ -77,10 +77,11 @@ const ProgressCtx = struct {
                     .receiving_bytes => "Receiving bytes",
                     .pruning_database => "Pruning database",
                     .compacting_database => "Compacting database",
+                    .rewriting_segments => "Rewriting segments",
                 };
                 // a byte phase names its progress instead of counting items
                 const total = switch (start.kind) {
-                    .sending_bytes, .receiving_bytes, .compacting_database => 0,
+                    .sending_bytes, .receiving_bytes, .compacting_database, .rewriting_segments => 0,
                     else => start.estimated_total_items,
                 };
                 self.node.* = root.start(name, total);
@@ -92,6 +93,7 @@ const ProgressCtx = struct {
                     .sending_bytes => node.setName(try std.mem.print(&buffer, "Sending bytes: {Bi:.2}", .{complete_total.count})),
                     .receiving_bytes => node.setName(try std.mem.print(&buffer, "Receiving bytes: {Bi:.2}", .{complete_total.count})),
                     .compacting_database => node.setName(try std.mem.print(&buffer, "Compacting database: {Bi:.2}", .{complete_total.count})),
+                    .rewriting_segments => node.setName(try std.mem.print(&buffer, "Rewriting segments: {Bi:.2}", .{complete_total.count})),
                     else => node.setCompletedItems(complete_total.count),
                 }
             },
@@ -660,12 +662,15 @@ fn runCommand(
                 );
                 endProgress();
                 try run_opts.out.print(
-                    \\.xit/db: {} -> {} bytes
+                    \\.xit/db and .xit/segments: {} -> {} bytes
                     \\
                 , .{
                     result.size_before,
                     result.size_after,
                 });
+                if (result.size_waiting > 0) {
+                    try run_opts.out.print("{} bytes of old segments are waiting for a later gc, since another process has the repo open\n", .{result.size_waiting});
+                }
             },
         },
         .clone => {},

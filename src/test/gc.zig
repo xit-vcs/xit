@@ -4,6 +4,7 @@ const std = @import("std");
 const rp = @import("../repo.zig");
 const obj = @import("../object.zig");
 const hash = @import("../hash.zig");
+const idx = @import("../index.zig");
 
 fn addFile(
     comptime repo_kind: rp.RepoKind,
@@ -192,6 +193,80 @@ test "gc ignores stale temporary files" {
     const actual = try repo.core.work_dir.readFileAlloc(io, "hello.md", allocator, .limited(1024));
     defer allocator.free(actual);
     try std.testing.expectEqualStrings("hello, world!", actual);
+}
+
+test "gc deletes segments only while no other repo is open" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const repo_opts = rp.RepoOpts(.xit){ .is_test = true };
+
+    // create the temp dir
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const temp_path = try temp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(temp_path);
+
+    const work_path = try std.Io.Dir.path.join(allocator, &.{ temp_path, "repo" });
+    defer allocator.free(work_path);
+
+    var repo = try rp.Repo(.xit, repo_opts).init(io, allocator, .{ .path = work_path });
+    defer repo.deinit(io, allocator);
+
+    // random content, so its chunks are its own
+    const content = try allocator.alloc(u8, 400_000);
+    defer allocator.free(content);
+    var prng = std.Random.DefaultPrng.init(44);
+    prng.random().bytes(content);
+    const dead_content = content[0..200_000];
+    const later_content = content[200_000..];
+
+    // the only multi-chunk file is committed and then reset away, so
+    // nothing in the first segment stays live
+    try addFile(.xit, repo_opts, &repo, io, allocator, "small.txt", "small");
+    const small_commit = try repo.commit(io, allocator, .{ .message = "small" });
+    try addFile(.xit, repo_opts, &repo, io, allocator, "dead.bin", dead_content);
+    _ = try repo.commit(io, allocator, .{ .message = "dead" });
+    const dead_oid = blk: {
+        var moment = try repo.core.latestMoment();
+        const state = rp.Repo(.xit, repo_opts).State(.read_only){ .core = &repo.core, .extra = .{ .moment = &moment } };
+        var index = try idx.Index(.xit, repo_opts).init(state, io, allocator);
+        defer index.deinit();
+        const entry = (index.entries.get("dead.bin") orelse return error.EntryNotFound)[0] orelse return error.EntryNotFound;
+        break :blk std.fmt.bytesToHex(entry.oid, .lower);
+    };
+    var reset = try repo.resetDir(io, allocator, .{ .target = .{ .oid = &small_commit } });
+    defer reset.deinit();
+
+    // another open repo may still read through an older moment, so its
+    // segments outlive a gc, which says how much they hold. the dead segment
+    // was the highest-numbered, so an empty one after it keeps its number
+    // from being reused.
+    {
+        var reader_repo = try rp.Repo(.xit, repo_opts).open(io, allocator, .{ .path = work_path });
+        defer reader_repo.deinit(io, allocator);
+        var moment = try reader_repo.core.latestMoment();
+
+        const result = try repo.garbageCollect(io, allocator, .{}, null);
+        try std.testing.expectEqual((try repo.core.repo_dir.statFile(io, "segments/0", .{})).size, result.size_waiting);
+
+        const state = rp.Repo(.xit, repo_opts).State(.read_only){ .core = &reader_repo.core, .extra = .{ .moment = &moment } };
+        var reader = try obj.ObjectReader(.xit, repo_opts).init(state, io, allocator, &dead_oid);
+        defer reader.deinit();
+        const actual = try reader.interface.allocRemaining(allocator, .unlimited);
+        defer allocator.free(actual);
+        try std.testing.expectEqualSlices(u8, dead_content, actual);
+    }
+
+    // once it is closed, the next gc deletes the segment it kept
+    try std.testing.expectEqual(0, (try repo.garbageCollect(io, allocator, .{}, null)).size_waiting);
+
+    // and a repo opened afterwards writes after the empty segment, not
+    // into a segment numbered like the deleted one
+    var later_repo = try rp.Repo(.xit, repo_opts).open(io, allocator, .{ .path = work_path });
+    defer later_repo.deinit(io, allocator);
+    try addFile(.xit, repo_opts, &later_repo, io, allocator, "later.bin", later_content);
+    try std.testing.expectError(error.FileNotFound, repo.core.repo_dir.access(io, "segments/0", .{}));
+    try std.testing.expect((try repo.core.repo_dir.statFile(io, "segments/1", .{})).size > 0);
 }
 
 test "gc with patches" {

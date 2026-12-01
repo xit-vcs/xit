@@ -4650,7 +4650,7 @@ test "inline and chunked objects" {
     // anything up to the minimum chunk size is a single chunk
     try testObjectStorage(4096, true, false);
     try testObjectStorage(200_000, false, false);
-    // a gc moves every record
+    // a gc moves every record in the db
     try testObjectStorage(0, true, true);
     try testObjectStorage(1, true, true);
     try testObjectStorage(4096, true, true);
@@ -4707,9 +4707,19 @@ fn testObjectStorage(size: usize, expect_inline: bool, collect: bool) !void {
 }
 
 test "shared chunks survive gc" {
+    // two objects share chunks, and each is the one kept in one case. which
+    // of them comes first in the object map depends only on their ids, so a
+    // live object comes before the dead one in one case and after it in the
+    // other.
+    try testSharedChunks(true);
+    try testSharedChunks(false);
+}
+
+fn testSharedChunks(keep_prefix: bool) !void {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     const opts: rp.RepoOpts(.xit) = .{ .is_test = true };
+    const DB = rp.Repo(.xit, opts).DB;
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
     const temp_path = try temp.dir.realPathFileAlloc(io, ".", allocator);
@@ -4719,36 +4729,43 @@ test "shared chunks survive gc" {
     var repo = try rp.Repo(.xit, opts).init(io, allocator, .{ .path = work_path });
     defer repo.deinit(io, allocator);
 
-    // the second object begins with the first one's bytes, so they share chunks
+    // one object begins with the other's bytes, so they share chunks
     const content = try allocator.alloc(u8, 300_000);
     defer allocator.free(content);
     var prng = std.Random.DefaultPrng.init(300_000);
     prng.random().bytes(content);
-    const kept = content[0..200_000];
-    try addFile(.xit, opts, &repo, io, allocator, "kept", kept);
-    _ = try repo.commit(io, allocator, .{ .message = "kept", .timestamp = 1 });
-    try repo.addBranch(io, .{ .name = "side" });
-    var switched = try repo.switchDir(io, allocator, .{ .target = .{ .ref = .{ .kind = .head, .name = "side" } } });
-    defer switched.deinit();
-    try addFile(.xit, opts, &repo, io, allocator, "dead", content);
-    _ = try repo.commit(io, allocator, .{ .message = "dead", .timestamp = 2 });
-    var switched_back = try repo.switchDir(io, allocator, .{ .target = .{ .ref = .{ .kind = .head, .name = "master" } } });
-    defer switched_back.deinit();
-    try repo.removeBranch(io, .{ .name = "side" });
+    const kept = if (keep_prefix) content[0..200_000] else content;
+    const dead = if (keep_prefix) content else content[0..200_000];
 
-    // the dead object's own chunks go, but the ones it shared must stay
-    const result = try repo.garbageCollect(io, allocator, .{}, null);
-    try std.testing.expect(result.size_after < result.size_before);
+    // the dead object's commit is reset away. the entries stored before it
+    // was added are the ones gc must keep.
+    try addFile(.xit, opts, &repo, io, allocator, "file", kept);
+    const kept_commit = try repo.commit(io, allocator, .{ .message = "kept" });
     var moment = try repo.core.latestMoment();
-    const state = rp.Repo(.xit, opts).State(.read_only){ .core = &repo.core, .extra = .{ .moment = &moment } };
-    var index = try idx.Index(.xit, opts).init(state, io, allocator);
-    defer index.deinit();
-    const entry = (index.entries.get("kept") orelse return error.EntryNotFound)[0] orelse return error.EntryNotFound;
-    var reader = try obj.ObjectReader(.xit, opts).init(state, io, allocator, &std.fmt.bytesToHex(entry.oid, .lower));
-    defer reader.deinit();
-    const actual = try reader.interface.allocRemaining(allocator, .unlimited);
+    const kept_entries = try (try DB.CountedHashMap(.read_only).init((try moment.getCursor(hash.hashInt(opts.hash, "chunk-hash->segment-offset"))).?)).count();
+    try addFile(.xit, opts, &repo, io, allocator, "file", dead);
+    _ = try repo.commit(io, allocator, .{ .message = "dead" });
+    var reset = try repo.resetDir(io, allocator, .{ .target = .{ .oid = &kept_commit } });
+    defer reset.deinit();
+
+    // the dead object's own chunks go, but the ones it shared must stay. the
+    // segment had dead space, so the kept records were copied into the next
+    // one and it was deleted, and the kept object reads from the copies.
+    _ = try repo.garbageCollect(io, allocator, .{}, null);
+    try std.testing.expectError(error.FileNotFound, repo.core.repo_dir.access(io, "segments/0", .{}));
+    moment = try repo.core.latestMoment();
+    try std.testing.expectEqual(kept_entries, try (try DB.CountedHashMap(.read_only).init((try moment.getCursor(hash.hashInt(opts.hash, "chunk-hash->segment-offset"))).?)).count());
+    try expectRecordBytesCounted(opts, &repo, io, allocator);
+    try repo.core.work_dir.deleteFile(io, "file");
+    try repo.restore(io, allocator, "file");
+    const actual = try repo.core.work_dir.readFileAlloc(io, "file", allocator, .limited(content.len * 2));
     defer allocator.free(actual);
     try std.testing.expectEqualSlices(u8, kept, actual);
+
+    // with nothing dead, a gc leaves the segments as they are. it only ever
+    // appends when rewriting, which would have started the next segment.
+    _ = try repo.garbageCollect(io, allocator, .{}, null);
+    try std.testing.expectError(error.FileNotFound, repo.core.repo_dir.access(io, "segments/2", .{}));
 }
 
 test "segment chunks survive undo and a failed transaction" {
@@ -4779,6 +4796,7 @@ test "segment chunks survive undo and a failed transaction" {
     try addFile(.xit, opts, &repo, io, allocator, "undone", undone);
     _ = try repo.commit(io, allocator, .{ .message = "undone" });
     const commit_index = add_index + 1;
+    try expectRecordBytesCounted(opts, &repo, io, allocator);
 
     // a transaction that fails after appending its chunks leaves them in the
     // segment as dead space, which no later write may touch
@@ -4815,6 +4833,7 @@ test "segment chunks survive undo and a failed transaction" {
     try repo.undo(io, add_index);
     try addFile(.xit, opts, &repo, io, allocator, "kept", kept);
     _ = try repo.commit(io, allocator, .{ .message = "kept" });
+    try expectRecordBytesCounted(opts, &repo, io, allocator);
     const segment_after = try repo.core.repo_dir.readFileAlloc(io, "segments/0", allocator, .limited(content.len * 2));
     defer allocator.free(segment_after);
     try std.testing.expectEqualSlices(u8, segment_before, segment_after);
@@ -4850,6 +4869,151 @@ test "segment chunks survive undo and a failed transaction" {
     defer allocator.free(last_segment);
     try std.testing.expect(last_segment.len > dead.len);
     try std.testing.expectEqualStrings(dead, last_segment[0..dead.len]);
+
+    // gc keeps the counts right too, even when the reopened repo keeps it
+    // from deleting the old segments
+    _ = try repo.garbageCollect(io, allocator, .{}, null);
+    try expectRecordBytesCounted(opts, &repo, io, allocator);
+}
+
+// temporary old chunk layout support
+test "an object in the old layout is stored anew when written again" {
+    const chunk = @import("../chunk.zig");
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const opts: rp.RepoOpts(.xit) = .{ .is_test = true };
+    const DB = rp.Repo(.xit, opts).DB;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const temp_path = try temp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(temp_path);
+    const work_path = try std.Io.Dir.path.join(allocator, &.{ temp_path, "repo" });
+    defer allocator.free(work_path);
+    var repo = try rp.Repo(.xit, opts).init(io, allocator, .{ .path = work_path });
+    defer repo.deinit(io, allocator);
+
+    const content = try allocator.alloc(u8, 200_000);
+    defer allocator.free(content);
+    var prng = std.Random.DefaultPrng.init(700_000);
+    prng.random().bytes(content);
+
+    // the object is added once for its id and records
+    const add_index = try (try DB.ArrayList(.read_only).init(repo.core.db.rootCursor().readOnly())).count();
+    try addFile(.xit, opts, &repo, io, allocator, "file", content);
+    const oid = blk: {
+        var moment = try repo.core.latestMoment();
+        const state = rp.Repo(.xit, opts).State(.read_only){ .core = &repo.core, .extra = .{ .moment = &moment } };
+        var index = try idx.Index(.xit, opts).init(state, io, allocator);
+        defer index.deinit();
+        break :blk ((index.entries.get("file") orelse return error.EntryNotFound)[0] orelse return error.EntryNotFound).oid;
+    };
+
+    // then the moment before the add is written again with the object in the
+    // old layout, built from those records, so no segment entry names them
+    const Ctx = struct {
+        core: *rp.Repo(.xit, opts).Core,
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        added: DB.HashMap(.read_only),
+        oid: hash.HashInt(opts.hash),
+
+        pub fn run(ctx: @This(), cursor: *DB.Cursor(.read_write)) !void {
+            const moment = try DB.HashMap(.read_write).init(cursor.*);
+            const entries = try (try ctx.added.cursor.readPath(void, &.{
+                .{ .hash_map_get = .{ .value = hash.hashInt(opts.hash, "object-id->content") } },
+                .{ .hash_map_get = .{ .value = ctx.oid } },
+            })).?.readBytesAlloc(ctx.allocator, null);
+            defer ctx.allocator.free(entries);
+            const locations = try DB.CountedHashMap(.read_only).init((try ctx.added.getCursor(hash.hashInt(opts.hash, "chunk-hash->segment-offset"))).?);
+            const records = try DB.CountedHashMap(.read_write).init(try moment.putCursor(hash.hashInt(opts.hash, "chunk-hash->record")));
+            const buffer = try ctx.allocator.create([chunk.max_record_len]u8);
+            defer ctx.allocator.destroy(buffer);
+            var old_entries = std.Io.Writer.Allocating.init(ctx.allocator);
+            defer old_entries.deinit();
+            var slots: std.ArrayList(@import("xitdb").Slot) = .empty;
+            defer slots.deinit(ctx.allocator);
+            var entry_reader = std.Io.Reader.fixed(entries);
+            while (entry_reader.bufferedLen() > 0) {
+                const key = hash.bytesToInt(opts.hash, (try entry_reader.takeArray(32))[0..comptime hash.byteLen(opts.hash)]);
+                const location = try (try locations.getCursor(key)).?.readUint();
+                const record, _ = try chunk.readSegmentRecord(opts, &ctx.core.segment_files, ctx.io, ctx.core.repo_dir, location, buffer);
+                var record_cursor = try records.putCursor(key);
+                try record_cursor.write(.{ .bytes = record[@sizeOf(u32)..] });
+                try slots.append(ctx.allocator, try record_cursor.slot());
+                try old_entries.writer.writeInt(u32, @intCast(record.len - @sizeOf(u32)), .big);
+                try old_entries.writer.writeInt(u64, try entry_reader.takeInt(u64, .big), .big);
+            }
+            const objects = try DB.CountedHashMap(.read_write).init(try moment.putCursor(hash.hashInt(opts.hash, "object-id->content")));
+            try objects.putKey(ctx.oid, .{ .bytes = "blob" });
+            const list = try DB.ArrayList(.read_write).init(try objects.putCursor(ctx.oid));
+            try list.append(.{ .bytes = old_entries.written() });
+            for (slots.items) |slot| try list.append(.{ .slot = slot });
+        }
+    };
+    const history = try DB.ArrayList(.read_write).init(repo.core.db.rootCursor());
+    try history.appendContext(
+        .{ .slot = try history.getSlot(add_index - 1) },
+        Ctx{ .core = &repo.core, .io = io, .allocator = allocator, .added = try repo.core.latestMoment(), .oid = hash.bytesToInt(opts.hash, &oid) },
+    );
+    try expectObjectContent(opts, &repo, io, allocator, &oid, .array_list, content);
+
+    // adding it again moves it out of the old layout
+    try addFile(.xit, opts, &repo, io, allocator, "file", content);
+    try expectObjectContent(opts, &repo, io, allocator, &oid, .bytes, content);
+
+    // so once it is dead, gc finds its chunks dead too
+    try addFile(.xit, opts, &repo, io, allocator, "file", "small");
+    _ = try repo.garbageCollect(io, allocator, .{}, null);
+    const moment = try repo.core.latestMoment();
+    try std.testing.expectEqual(0, try (try DB.CountedHashMap(.read_only).init((try moment.getCursor(hash.hashInt(opts.hash, "chunk-hash->segment-offset"))).?)).count());
+    try std.testing.expectEqual(0, try (try DB.CountedHashMap(.read_only).init((try moment.getCursor(hash.hashInt(opts.hash, "chunk-hash->record"))).?)).count());
+    try std.testing.expectError(error.FileNotFound, repo.core.repo_dir.access(io, "segments/0", .{}));
+}
+
+// the object's value has the tag `tag`, and it reads back as `content`
+fn expectObjectContent(
+    comptime opts: rp.RepoOpts(.xit),
+    repo: *rp.Repo(.xit, opts),
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    oid: *const [hash.byteLen(opts.hash)]u8,
+    tag: @import("xitdb").Tag,
+    content: []const u8,
+) !void {
+    var moment = try repo.core.latestMoment();
+    const value_cursor = (try moment.cursor.readPath(void, &.{
+        .{ .hash_map_get = .{ .value = hash.hashInt(opts.hash, "object-id->content") } },
+        .{ .hash_map_get = .{ .value = hash.bytesToInt(opts.hash, oid) } },
+    })).?;
+    try std.testing.expectEqual(tag, (try value_cursor.slot()).tag);
+    const state = rp.Repo(.xit, opts).State(.read_only){ .core = &repo.core, .extra = .{ .moment = &moment } };
+    var reader = try obj.ObjectReader(.xit, opts).init(state, io, allocator, &std.fmt.bytesToHex(oid.*, .lower));
+    defer reader.deinit();
+    const actual = try reader.interface.allocRemaining(allocator, .unlimited);
+    defer allocator.free(actual);
+    try std.testing.expectEqualSlices(u8, content, actual);
+}
+
+// every segment's count is the bytes of the records the map names in it
+fn expectRecordBytesCounted(comptime opts: rp.RepoOpts(.xit), repo: *rp.Repo(.xit, opts), io: std.Io, allocator: std.mem.Allocator) !void {
+    const chunk = @import("../chunk.zig");
+    const DB = rp.Repo(.xit, opts).DB;
+    var moment = try repo.core.latestMoment();
+    var sums: std.AutoArrayHashMapUnmanaged(u32, u64) = .empty;
+    defer sums.deinit(allocator);
+    var entries = try (try DB.CountedHashMap(.read_only).init((try moment.getCursor(hash.hashInt(opts.hash, "chunk-hash->segment-offset"))).?)).iterator();
+    while (try entries.next()) |*entry_cursor| {
+        const location = try (try entry_cursor.readKeyValuePair()).value_cursor.readUint();
+        const sum = try sums.getOrPutValue(allocator, @intCast(location >> 32), 0);
+        sum.value_ptr.* += try chunk.segmentRecordLength(&repo.core.segment_files, io, repo.core.repo_dir, location);
+    }
+    var counts = try (try DB.HashMap(.read_only).init((try moment.getCursor(hash.hashInt(opts.hash, "segment->record-bytes"))).?)).iterator();
+    while (try counts.next()) |*entry_cursor| {
+        const kv_pair = try entry_cursor.readKeyValuePair();
+        const sum = if (sums.fetchSwapRemove(@intCast(kv_pair.hash))) |entry| entry.value else 0;
+        try std.testing.expectEqual(sum, try kv_pair.value_cursor.readUint());
+    }
+    try std.testing.expectEqual(0, sums.count());
 }
 
 /// replacement for the removed `"str" ** n` syntax
