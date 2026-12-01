@@ -311,8 +311,6 @@ fn pruneWithSets(
         .{ patch.COMMIT_ID_TO_STATS_KEY, 1 },
         .{ "patch-id->edit-list", 1 },
         .{ "edit-id->edit", 1 },
-        // temporary old chunk layout support
-        .{ "chunk-hash->record", 1 },
     }) |map| {
         const cursor = try state.extra.moment.getCursor(hash.hashInt(repo_opts.hash, map[0])) orelse continue;
         const counted = try DB.CountedHashMap(.read_only).init(cursor);
@@ -328,9 +326,7 @@ fn pruneWithSets(
     // writing copies the map, so the cursor keeps seeing every entry.
 
     const dead_chunks = try SetsDb(repo_opts).HashSet(.read_write).init(try sets.putCursor(hash.hashInt(repo_opts.hash, "dead-chunks")));
-    // temporary old chunk layout support
-    const referenced_positions = try SetsDb(repo_opts).HashSet(.read_write).init(try sets.putCursor(hash.hashInt(repo_opts.hash, "referenced-positions")));
-    try pruneObjects(repo_opts, state, io, live_oids, dead_chunks, referenced_positions, progress_ctx_maybe);
+    try pruneObjects(repo_opts, state, io, allocator, live_oids, dead_chunks, progress_ctx_maybe);
     try pruneOidMap(repo_opts, state, io, patches, "patch-id->edit-list", progress_ctx_maybe);
     try pruneOidMap(repo_opts, state, io, edits, "edit-id->edit", progress_ctx_maybe);
 
@@ -366,22 +362,8 @@ fn pruneWithSets(
         }
     }
 
-    // temporary old chunk layout support: records no live object points at are removed
-    if (try state.extra.moment.getCursor(hash.hashInt(repo_opts.hash, "chunk-hash->record"))) |old_chunk_map_cursor| {
-        const old_chunk_map = try DB.CountedHashMap(.read_only).init(old_chunk_map_cursor);
-        const new_chunk_map_cursor = try state.extra.moment.putCursor(hash.hashInt(repo_opts.hash, "chunk-hash->record"));
-        const new_chunk_map = try DB.CountedHashMap(.read_write).init(new_chunk_map_cursor);
-
-        var iter = try old_chunk_map.iterator();
-        while (try iter.next()) |*entry_cursor| {
-            const kv_pair = try entry_cursor.readKeyValuePair();
-            const record_position = try chunk.chunkRecordPosition(kv_pair.value_cursor);
-            if (try referenced_positions.getSlot(record_position) == null) {
-                _ = try new_chunk_map.remove(kv_pair.hash);
-            }
-            try report(repo_opts, io, progress_ctx_maybe, .{ .complete_one = .pruning_database });
-        }
-    }
+    // temporary old chunk layout support: every live object has been converted, so no record here is named
+    _ = try state.extra.moment.remove(hash.hashInt(repo_opts.hash, "chunk-hash->record"));
 
     try report(repo_opts, io, progress_ctx_maybe, .{ .end = .pruning_database });
 
@@ -677,9 +659,10 @@ fn pruneObjects(
     comptime repo_opts: rp.RepoOpts(.xit),
     state: rp.Repo(.xit, repo_opts).State(.read_write),
     io: std.Io,
+    // temporary old chunk layout support
+    allocator: std.mem.Allocator,
     live_oids: SetsDb(repo_opts).HashSet(.read_write),
     dead_chunks: SetsDb(repo_opts).HashSet(.read_write),
-    referenced_positions: SetsDb(repo_opts).HashSet(.read_write),
     progress_ctx_maybe: ?repo_opts.ProgressCtx,
 ) !void {
     const DB = rp.Repo(.xit, repo_opts).DB;
@@ -697,11 +680,9 @@ fn pruneObjects(
             _ = try new_map.remove(kv_pair.hash);
             continue;
         }
-        // temporary old chunk layout support: only an old chunked object points
-        // at records, through the slots after its first element
-        if ((try kv_pair.value_cursor.slot()).tag != .array_list) continue;
-        const list = try DB.ArrayList(.read_only).init(kv_pair.value_cursor);
-        var records = try list.iteratorFrom(1);
-        while (try records.next()) |record_cursor| try referenced_positions.put(try chunk.chunkRecordPosition(record_cursor), .{ .uint = 1 });
+        // temporary old chunk layout support
+        try chunk.convertOldObject(repo_opts, state, io, allocator, new_map, kv_pair.hash, kv_pair.value_cursor);
     }
+    // temporary old chunk layout support: the copied records must be durable before the transaction commits
+    try chunk.syncSegment(&state.core.segment_files, io);
 }

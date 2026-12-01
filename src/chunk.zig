@@ -90,7 +90,8 @@
 //! first element is a blob of (u32 record size, u64 end offset) entries and
 //! whose other elements are slots pointing at records in chunk-hash->record.
 //! they are still read, and one written again is stored anew, since its new
-//! chunks are already in segments (temporary old chunk layout support).
+//! chunks are already in segments. gc stores every live one anew, copying its
+//! records into segments as they are (temporary old chunk layout support).
 
 const std = @import("std");
 const hash = @import("./hash.zig");
@@ -631,6 +632,57 @@ pub fn writeChunks(
     }
 
     try object_map.put(object_hash, .{ .bytes = entries.written() });
+}
+
+// temporary old chunk layout support: store an object in the old layout in
+// the current one. its records are copied as they are, since each holds its
+// chunk hash, so nothing is decoded and its content can't change.
+pub fn convertOldObject(
+    comptime repo_opts: rp.RepoOpts(.xit),
+    state: rp.Repo(.xit, repo_opts).State(.read_write),
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    objects: rp.Repo(.xit, repo_opts).DB.CountedHashMap(.read_write),
+    object_hash: hash.HashInt(repo_opts.hash),
+    content_cursor: rp.Repo(.xit, repo_opts).DB.Cursor(.read_only),
+) !void {
+    const DB = rp.Repo(.xit, repo_opts).DB;
+    if ((try content_cursor.slot()).tag != .array_list) return;
+    const list = try DB.ArrayList(.read_only).init(content_cursor);
+    const old_entries = try ((try list.getCursor(0)) orelse return error.WrongChunkInfoSize).readBytesAlloc(allocator, null);
+    defer allocator.free(old_entries);
+    // a slot missing for an entry would silently shorten the object
+    if (old_entries.len % stored_entry_size != 0 or old_entries.len / stored_entry_size + 1 != try list.count()) return error.WrongChunkInfoSize;
+
+    // the empty object is inline: zeroes make its size and an uncompressed record
+    if (old_entries.len == 0) {
+        var value: [inline_size_len + chunk_record_header_size]u8 = @splat(0);
+        @memcpy(value[inline_size_len + @sizeOf(CompressKind) ..], &chunkHash(""));
+        return try objects.put(object_hash, .{ .bytes_object = .{ .value = &value, .format_tag = inline_format_tag } });
+    }
+
+    const index_map = try DB.CountedHashMap(.read_write).init(try state.extra.moment.putCursor(hash.hashInt(repo_opts.hash, "chunk-hash->segment-offset")));
+    const buffer = try allocator.create([max_record_len]u8);
+    defer allocator.destroy(buffer);
+    var entries = std.Io.Writer.Allocating.init(allocator);
+    defer entries.deinit();
+    var tail_maybe: ?Tail = null;
+    var old_reader = std.Io.Reader.fixed(old_entries);
+    var records = try list.iteratorFrom(1);
+    while (try records.next()) |record_cursor| {
+        const record = try record_cursor.readBytes(buffer[record_size_len..]);
+        if (record.len < chunk_record_header_size or record.len != try old_reader.takeInt(u32, .big)) return error.WrongChunkSize;
+        const chunk_hash = record[@sizeOf(CompressKind)..chunk_record_header_size];
+        const chunk_hash_int = hash.bytesToInt(repo_opts.hash, chunk_hash[0..comptime hash.byteLen(repo_opts.hash)]);
+        if (try index_map.getCursor(chunk_hash_int) == null) {
+            std.mem.writeInt(u32, buffer[0..record_size_len], @intCast(record.len), .big);
+            try index_map.put(chunk_hash_int, .{ .uint = try appendRecord(repo_opts, state, io, allocator, &tail_maybe, buffer[0 .. record_size_len + record.len]) });
+        }
+        try entries.writer.writeAll(chunk_hash);
+        try entries.writer.writeInt(u64, try old_reader.takeInt(u64, .big), .big);
+    }
+    if (tail_maybe) |tail| try addRecordBytes(repo_opts, state, tail.number, tail.uncounted);
+    try objects.put(object_hash, .{ .bytes = entries.written() });
 }
 
 // put the map key of each chunk in segments that an object's content names
