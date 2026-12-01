@@ -85,13 +85,6 @@
 //! payload is never longer than the chunk, and decompressed into a one-chunk
 //! cache, checking its size and that it is the chunk the entry names. later
 //! reads within that chunk, the common case, read nothing.
-//!
-//! repos written before segments keep multi-chunk objects as a list, whose
-//! first element is a blob of (u32 record size, u64 end offset) entries and
-//! whose other elements are slots pointing at records in chunk-hash->record.
-//! they are still read, and one written again is stored anew, since its new
-//! chunks are already in segments. gc stores every live one anew, copying its
-//! records into segments as they are (temporary old chunk layout support).
 
 const std = @import("std");
 const hash = @import("./hash.zig");
@@ -611,9 +604,7 @@ pub fn writeChunks(
     // writes all of its trees, so rewriting them would grow the database each time.
     if (try state.extra.moment.getCursor(hash.hashInt(repo_opts.hash, "object-id->content"))) |existing_cursor| {
         const existing = try DB.CountedHashMap(.read_only).init(existing_cursor);
-        // temporary old chunk layout support: an old object is replaced, since
-        // the chunks just stored must be named or gc would never find them dead
-        if (try existing.getCursor(object_hash)) |cursor| if ((try cursor.slot()).tag != .array_list) return;
+        if (try existing.getCursor(object_hash) != null) return;
     }
 
     const object_map_cursor = try state.extra.moment.putCursor(hash.hashInt(repo_opts.hash, "object-id->content"));
@@ -632,57 +623,6 @@ pub fn writeChunks(
     }
 
     try object_map.put(object_hash, .{ .bytes = entries.written() });
-}
-
-// temporary old chunk layout support: store an object in the old layout in
-// the current one. its records are copied as they are, since each holds its
-// chunk hash, so nothing is decoded and its content can't change.
-pub fn convertOldObject(
-    comptime repo_opts: rp.RepoOpts(.xit),
-    state: rp.Repo(.xit, repo_opts).State(.read_write),
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    objects: rp.Repo(.xit, repo_opts).DB.CountedHashMap(.read_write),
-    object_hash: hash.HashInt(repo_opts.hash),
-    content_cursor: rp.Repo(.xit, repo_opts).DB.Cursor(.read_only),
-) !void {
-    const DB = rp.Repo(.xit, repo_opts).DB;
-    if ((try content_cursor.slot()).tag != .array_list) return;
-    const list = try DB.ArrayList(.read_only).init(content_cursor);
-    const old_entries = try ((try list.getCursor(0)) orelse return error.WrongChunkInfoSize).readBytesAlloc(allocator, null);
-    defer allocator.free(old_entries);
-    // a slot missing for an entry would silently shorten the object
-    if (old_entries.len % stored_entry_size != 0 or old_entries.len / stored_entry_size + 1 != try list.count()) return error.WrongChunkInfoSize;
-
-    // the empty object is inline: zeroes make its size and an uncompressed record
-    if (old_entries.len == 0) {
-        var value: [inline_size_len + chunk_record_header_size]u8 = @splat(0);
-        @memcpy(value[inline_size_len + @sizeOf(CompressKind) ..], &chunkHash(""));
-        return try objects.put(object_hash, .{ .bytes_object = .{ .value = &value, .format_tag = inline_format_tag } });
-    }
-
-    const index_map = try DB.CountedHashMap(.read_write).init(try state.extra.moment.putCursor(hash.hashInt(repo_opts.hash, "chunk-hash->segment-offset")));
-    const buffer = try allocator.create([max_record_len]u8);
-    defer allocator.destroy(buffer);
-    var entries = std.Io.Writer.Allocating.init(allocator);
-    defer entries.deinit();
-    var tail_maybe: ?Tail = null;
-    var old_reader = std.Io.Reader.fixed(old_entries);
-    var records = try list.iteratorFrom(1);
-    while (try records.next()) |record_cursor| {
-        const record = try record_cursor.readBytes(buffer[record_size_len..]);
-        if (record.len < chunk_record_header_size or record.len != try old_reader.takeInt(u32, .big)) return error.WrongChunkSize;
-        const chunk_hash = record[@sizeOf(CompressKind)..chunk_record_header_size];
-        const chunk_hash_int = hash.bytesToInt(repo_opts.hash, chunk_hash[0..comptime hash.byteLen(repo_opts.hash)]);
-        if (try index_map.getCursor(chunk_hash_int) == null) {
-            std.mem.writeInt(u32, buffer[0..record_size_len], @intCast(record.len), .big);
-            try index_map.put(chunk_hash_int, .{ .uint = try appendRecord(repo_opts, state, io, allocator, &tail_maybe, buffer[0 .. record_size_len + record.len]) });
-        }
-        try entries.writer.writeAll(chunk_hash);
-        try entries.writer.writeInt(u64, try old_reader.takeInt(u64, .big), .big);
-    }
-    if (tail_maybe) |tail| try addRecordBytes(repo_opts, state, tail.number, tail.uncounted);
-    try objects.put(object_hash, .{ .bytes = entries.written() });
 }
 
 // put the map key of each chunk in segments that an object's content names
@@ -820,65 +760,6 @@ fn decodeChunk(record: []const u8, chunk_size: usize, buf: []u8) !void {
     if (kind == .none) @memcpy(buf[0..chunk.len], chunk);
 }
 
-// read the chunk record that starts at `position` into `record_buffer`,
-// then decode it into `buf`
-fn readRecord(
-    comptime repo_opts: rp.RepoOpts(.xit),
-    db: *rp.Repo(.xit, repo_opts).DB,
-    position: u64,
-    record_size: u32,
-    chunk_size: usize,
-    record_buffer: []u8,
-    buf: []u8,
-) !void {
-    if (record_size > record_buffer.len) return error.WrongChunkSize;
-    var reader = db.core.reader();
-    try reader.seekTo(position);
-    try reader.interface.readSliceAll(record_buffer[0..record_size]);
-    try decodeChunk(record_buffer[0..record_size], chunk_size, buf);
-}
-
-// temporary old chunk layout support: the size of an entry in the blob that
-// starts an old chunked object's list
-const stored_entry_size = @sizeOf(u32) + @sizeOf(u64);
-
-// temporary old chunk layout support: an old chunked object's entry paired
-// with the position of its record
-const ChunkEntry = struct {
-    position: u64,
-    size: u32,
-    end_offset: u64,
-};
-
-// temporary old chunk layout support: the position of a chunk record's xitdb
-// byte-array header, which identifies the record
-pub fn chunkRecordPosition(cursor: anytype) !u64 {
-    const slot = try cursor.slot();
-    if (slot.tag != .bytes) return error.UnexpectedTag;
-    return slot.value;
-}
-
-// temporary old chunk layout support: the index of the chunk covering
-// `position`, or null if the position is past the last chunk. binary search
-// for the first chunk whose end offset is greater than the position.
-fn findChunkIndex(
-    chunk_info: []const ChunkEntry,
-    position: u64,
-) ?usize {
-    var left: usize = 0;
-    var right: usize = chunk_info.len;
-    while (left < right) {
-        const mid = left + ((right - left) / 2);
-        if (position < chunk_info[mid].end_offset) {
-            right = mid;
-        } else {
-            left = mid + 1;
-        }
-    }
-
-    return if (left < chunk_info.len) left else null;
-}
-
 pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
     return struct {
         core: *rp.Repo(.xit, repo_opts).Core,
@@ -902,17 +783,12 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
         // of bytes). the map that locates their chunks is opened then too.
         entries: []const u8,
         chunk_map: ?rp.Repo(.xit, repo_opts).DB.CountedHashMap(.read_only),
-        // temporary old chunk layout support: an old chunked object's entries,
-        // built on the first read
-        chunk_info: ?[]ChunkEntry,
 
         const Content = union(enum) {
             // the record of an inline object
             inline_record: ChunkLocation,
             // the moment the object was read from, whose map locates its chunks
             segment_entries: rp.Repo(.xit, repo_opts).DB.HashMap(.read_only),
-            // temporary old chunk layout support
-            chunk_list,
         };
 
         pub fn init(
@@ -944,23 +820,12 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
                 const record_size = std.math.cast(u32, std.math.sub(u64, value_size, inline_size_len) catch return error.WrongChunkSize) orelse return error.WrongChunkSize;
                 content = .{ .inline_record = .{ .position = value_slot.value + head.len, .size = record_size } };
                 break :blk std.mem.readInt(u32, head[@sizeOf(u64)..], .big);
-            } else if (value_slot.tag == .bytes) blk: {
+            } else blk: {
                 // untagged bytes are segment entries. the last end offset is the object size.
                 content = .{ .segment_entries = state.extra.moment.* };
                 var read_buffer: [@sizeOf(u64)]u8 = undefined;
                 var reader = try kv_pair.value_cursor.reader(&read_buffer);
                 if (reader.size == 0 or reader.size % segment_entry_size != 0) return error.WrongChunkInfoSize;
-                try reader.seekTo(reader.size - @sizeOf(u64));
-                break :blk try reader.interface.takeInt(u64, .big);
-            } else blk: {
-                // temporary old chunk layout support: the last end offset in the entries is the object size
-                content = .chunk_list;
-                const list = try rp.Repo(.xit, repo_opts).DB.ArrayList(.read_only).init(kv_pair.value_cursor);
-                var entries_cursor = (try list.getCursor(0)) orelse return error.WrongChunkInfoSize;
-                var read_buffer: [@sizeOf(u64)]u8 = undefined;
-                var reader = try entries_cursor.reader(&read_buffer);
-                if (reader.size == 0) break :blk 0;
-                if (reader.size < stored_entry_size or reader.size % stored_entry_size != 0) return error.WrongChunkInfoSize;
                 try reader.seekTo(reader.size - @sizeOf(u64));
                 break :blk try reader.interface.takeInt(u64, .big);
             };
@@ -982,13 +847,10 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
                 .cache_end = 0,
                 .entries = &.{},
                 .chunk_map = null,
-                .chunk_info = null,
             };
         }
 
         pub fn deinit(self: *ChunkObjectReader(repo_opts), _: std.Io, allocator: std.mem.Allocator) void {
-            // temporary old chunk layout support
-            if (self.chunk_info) |chunk_info| allocator.free(chunk_info);
             allocator.free(self.chunk_cache);
             allocator.free(self.record_buffer);
             allocator.free(self.entries);
@@ -1032,7 +894,12 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
                     // an inline object is a single record covering the whole object
                     .inline_record => |location| {
                         const object_size = std.math.cast(usize, self.header.size) orelse return error.WrongChunkSize;
-                        try readRecord(repo_opts, &self.core.db, location.position, location.size, object_size, self.record_buffer, self.chunk_cache);
+                        if (location.size > self.record_buffer.len) return error.WrongChunkSize;
+                        const record = self.record_buffer[0..location.size];
+                        var reader = self.core.db.core.reader();
+                        try reader.seekTo(location.position);
+                        try reader.interface.readSliceAll(record);
+                        try decodeChunk(record, object_size, self.chunk_cache);
                         self.cache_start = 0;
                         self.cache_end = self.header.size;
                     },
@@ -1089,8 +956,6 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
                         self.cache_start = chunk_start;
                         self.cache_end = chunk_end;
                     },
-                    // temporary old chunk layout support
-                    .chunk_list => try self.readListChunk(),
                 }
                 if (self.position < self.cache_start or self.position >= self.cache_end) return error.WrongChunkSize;
             }
@@ -1101,48 +966,6 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
             const read_size = @min(buf.len, avail);
             @memcpy(buf[0..read_size], self.chunk_cache[off .. off + read_size]);
             return read_size;
-        }
-
-        // temporary old chunk layout support: read the chunk record covering
-        // the position into the cache
-        fn readListChunk(self: *ChunkObjectReader(repo_opts)) !void {
-            // build the chunk info in memory the first time it's needed, pairing
-            // each stored entry with the position of the record its slot points at
-            const chunk_info = self.chunk_info orelse blk: {
-                const list = try rp.Repo(.xit, repo_opts).DB.ArrayList(.read_only).init(self.content_cursor);
-                var entries_cursor = (try list.getCursor(0)) orelse return error.WrongChunkInfoSize;
-                // read the entries in one call. small reads aren't served from a buffer.
-                var reader = try entries_cursor.reader(&.{});
-                const entries = try self.allocator.alloc(u8, std.math.cast(usize, reader.size) orelse return error.WrongChunkInfoSize);
-                defer self.allocator.free(entries);
-                try reader.interface.readSliceAll(entries);
-                const chunk_count = entries.len / stored_entry_size;
-                if (entries.len % stored_entry_size != 0 or chunk_count + 1 != try list.count()) return error.WrongChunkInfoSize;
-                const chunk_info = try self.allocator.alloc(ChunkEntry, chunk_count);
-                errdefer self.allocator.free(chunk_info);
-                var records = try list.iteratorFrom(1);
-                for (0..chunk_count) |index| {
-                    const record_cursor = (try records.next()) orelse return error.WrongChunkInfoSize;
-                    const stored = entries[index * stored_entry_size ..][0..stored_entry_size];
-                    chunk_info[index] = .{
-                        .position = try chunkRecordPosition(record_cursor),
-                        .size = std.mem.readInt(u32, stored[0..@sizeOf(u32)], .big),
-                        .end_offset = std.mem.readInt(u64, stored[@sizeOf(u32)..], .big),
-                    };
-                }
-                self.chunk_info = chunk_info;
-                break :blk chunk_info;
-            };
-
-            const chunk_index = findChunkIndex(chunk_info, self.position) orelse return error.WrongChunkInfoSize;
-            const entry = chunk_info[chunk_index];
-            if (entry.end_offset > self.header.size) return error.WrongChunkSize;
-            const object_offset = if (chunk_index == 0) 0 else chunk_info[chunk_index - 1].end_offset;
-            // offsets come from the database, so a damaged entry must be an error, not a panic
-            const chunk_size = std.math.cast(usize, std.math.sub(u64, entry.end_offset, object_offset) catch return error.WrongChunkSize) orelse return error.WrongChunkSize;
-            try readRecord(repo_opts, &self.core.db, entry.position + @sizeOf(u64), entry.size, chunk_size, self.record_buffer, self.chunk_cache);
-            self.cache_start = object_offset;
-            self.cache_end = entry.end_offset;
         }
 
         pub fn reset(self: *ChunkObjectReader(repo_opts)) !void {

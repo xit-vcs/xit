@@ -326,7 +326,7 @@ fn pruneWithSets(
     // writing copies the map, so the cursor keeps seeing every entry.
 
     const dead_chunks = try SetsDb(repo_opts).HashSet(.read_write).init(try sets.putCursor(hash.hashInt(repo_opts.hash, "dead-chunks")));
-    try pruneObjects(repo_opts, state, io, allocator, live_oids, dead_chunks, progress_ctx_maybe);
+    try pruneObjects(repo_opts, state, io, live_oids, dead_chunks, progress_ctx_maybe);
     try pruneOidMap(repo_opts, state, io, patches, "patch-id->edit-list", progress_ctx_maybe);
     try pruneOidMap(repo_opts, state, io, edits, "edit-id->edit", progress_ctx_maybe);
 
@@ -361,9 +361,6 @@ fn pruneWithSets(
             for (shrunk.keys()) |number| _ = try counts.remove(number);
         }
     }
-
-    // temporary old chunk layout support: every live object has been converted, so no record here is named
-    _ = try state.extra.moment.remove(hash.hashInt(repo_opts.hash, "chunk-hash->record"));
 
     try report(repo_opts, io, progress_ctx_maybe, .{ .end = .pruning_database });
 
@@ -523,7 +520,8 @@ pub fn compactDatabase(
         .progress_ctx_maybe = progress_ctx_maybe,
     });
 
-    // objects point at their chunk records through slots, so compaction has already moved them
+    // an inline object's record is part of its value, and the other records
+    // are found by chunk hash, so nothing is left pointing into the old file
     try new_db_file.sync(io);
 
     const size_after = try new_db_file.length(io);
@@ -659,8 +657,6 @@ fn pruneObjects(
     comptime repo_opts: rp.RepoOpts(.xit),
     state: rp.Repo(.xit, repo_opts).State(.read_write),
     io: std.Io,
-    // temporary old chunk layout support
-    allocator: std.mem.Allocator,
     live_oids: SetsDb(repo_opts).HashSet(.read_write),
     dead_chunks: SetsDb(repo_opts).HashSet(.read_write),
     progress_ctx_maybe: ?repo_opts.ProgressCtx,
@@ -678,11 +674,6 @@ fn pruneObjects(
         if (try live_oids.getSlot(kv_pair.hash) == null) {
             try chunk.updateChunkKeys(repo_opts, kv_pair.value_cursor, dead_chunks, .put);
             _ = try new_map.remove(kv_pair.hash);
-            continue;
         }
-        // temporary old chunk layout support
-        try chunk.convertOldObject(repo_opts, state, io, allocator, new_map, kv_pair.hash, kv_pair.value_cursor);
     }
-    // temporary old chunk layout support: the copied records must be durable before the transaction commits
-    try chunk.syncSegment(&state.core.segment_files, io);
 }
