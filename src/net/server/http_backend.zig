@@ -112,7 +112,13 @@ pub fn run(
             try sendForbidden(response_kind, writer);
             return error.CancelTransaction;
         },
-        error.BadRequest, error.UnsupportedMediaType => return error.CancelTransaction,
+        // the method matched the route above, so this answers 400
+        error.BadRequest => {
+            try sendBadRequest(response_kind, writer, options.request_method, options);
+            return error.CancelTransaction;
+        },
+        // its response was already sent
+        error.UnsupportedMediaType => return error.CancelTransaction,
         else => return err,
     };
 }

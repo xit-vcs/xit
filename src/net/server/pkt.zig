@@ -18,6 +18,7 @@ pub fn pktLineHeader(len: usize) [4]u8 {
 // flush-pkt or delim-pkt must flush the writer themselves.
 pub fn writePktLine(writer: *std.Io.Writer, data: []const u8) std.Io.Writer.Error!void {
     const len = data.len + PKT_LEN_SIZE;
+    if (len > LARGE_PACKET_MAX) return error.WriteFailed;
     try writer.writeAll(&pktLineHeader(len));
     try writer.writeAll(data);
 }
@@ -25,7 +26,7 @@ pub fn writePktLine(writer: *std.Io.Writer, data: []const u8) std.Io.Writer.Erro
 pub fn writePktLineFmt(writer: *std.Io.Writer, comptime fmt: []const u8, args: anytype) std.Io.Writer.Error!void {
     // count the length first so the line can be printed straight into the writer
     const data_len = std.fmt.count(fmt, args);
-    if (data_len > LARGE_PACKET_MAX) return error.WriteFailed;
+    if (data_len + PKT_LEN_SIZE > LARGE_PACKET_MAX) return error.WriteFailed;
     try writer.writeAll(&pktLineHeader(data_len + PKT_LEN_SIZE));
     try writer.print(fmt, args);
 }
@@ -42,6 +43,7 @@ pub fn writePktDelim(writer: *std.Io.Writer) std.Io.Writer.Error!void {
 
 pub fn writePktLineSB(writer: *std.Io.Writer, band: u8, data: []const u8) std.Io.Writer.Error!void {
     const len = data.len + PKT_LEN_SIZE + 1;
+    if (len > LARGE_PACKET_MAX) return error.WriteFailed;
     try writer.writeAll(&pktLineHeader(len));
     try writer.writeByte(band);
     try writer.writeAll(data);
@@ -49,7 +51,7 @@ pub fn writePktLineSB(writer: *std.Io.Writer, band: u8, data: []const u8) std.Io
 
 pub fn writePktLineSBFmt(writer: *std.Io.Writer, band: u8, comptime fmt: []const u8, args: anytype) std.Io.Writer.Error!void {
     const data_len = std.fmt.count(fmt, args);
-    if (data_len > LARGE_PACKET_MAX) return error.WriteFailed;
+    if (data_len + PKT_LEN_SIZE + 1 > LARGE_PACKET_MAX) return error.WriteFailed;
     try writer.writeAll(&pktLineHeader(data_len + PKT_LEN_SIZE + 1));
     try writer.writeByte(band);
     try writer.print(fmt, args);

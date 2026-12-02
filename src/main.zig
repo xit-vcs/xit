@@ -232,13 +232,41 @@ pub fn run(
                 defer if (work_path_maybe) |work_path| allocator.free(work_path);
                 const work_path = work_path_maybe orelse cwd_path;
 
+                // the server commands serve only the repo they are given,
+                // never one around it, and http-backend answers with a 404
+                // when there is none
+                const is_http_backend = cli_cmd == .http_backend;
+                const require_repo_root = switch (cli_cmd) {
+                    .upload_pack, .receive_pack, .http_backend => true,
+                    else => false,
+                };
+                const open_opts = rp.InitOpts{ .path = work_path, .global_config_path = global_config_path, .require_repo_root = require_repo_root };
+
                 if (any_repo_opts.hash) |hash_kind| {
-                    var repo = try rp.Repo(repo_kind, any_repo_opts.toRepoOptsWithHash(hash_kind)).open(io, allocator, .{ .path = work_path, .global_config_path = global_config_path });
+                    var repo = rp.Repo(repo_kind, any_repo_opts.toRepoOptsWithHash(hash_kind)).open(io, allocator, open_opts) catch |err| switch (err) {
+                        error.FileNotFound, error.NotDir, error.RepoNotFound => {
+                            if (!is_http_backend) return err;
+                            var http_stdout_buf: [any_repo_opts.buffer_size]u8 = undefined;
+                            var http_stdout_writer = std.Io.File.stdout().writer(io, &http_stdout_buf);
+                            try server_http_backend.sendNotFound(&http_stdout_writer.interface);
+                            return;
+                        },
+                        else => |e| return e,
+                    };
                     defer repo.deinit(io, allocator);
                     try runCommand(repo_kind, any_repo_opts.toRepoOptsWithHash(hash_kind), &repo, io, allocator, cli_cmd, run_opts);
                 } else {
                     // if no hash was specified, use AnyRepo to detect the hash being used
-                    var any_repo = try rp.AnyRepo(repo_kind, any_repo_opts).open(io, allocator, .{ .path = work_path, .global_config_path = global_config_path });
+                    var any_repo = rp.AnyRepo(repo_kind, any_repo_opts).open(io, allocator, open_opts) catch |err| switch (err) {
+                        error.FileNotFound, error.NotDir, error.RepoNotFound => {
+                            if (!is_http_backend) return err;
+                            var http_stdout_buf: [any_repo_opts.buffer_size]u8 = undefined;
+                            var http_stdout_writer = std.Io.File.stdout().writer(io, &http_stdout_buf);
+                            try server_http_backend.sendNotFound(&http_stdout_writer.interface);
+                            return;
+                        },
+                        else => |e| return e,
+                    };
                     defer any_repo.deinit(io, allocator);
                     switch (any_repo) {
                         inline else => |*repo| {
@@ -768,7 +796,8 @@ fn runCommand(
                 .content_type = environ_map.get("CONTENT_TYPE") orelse "",
                 .content_encoding = environ_map.get("HTTP_CONTENT_ENCODING") orelse "",
                 .has_remote_user = environ_map.get("REMOTE_USER") != null,
-                .protocol_version = server_common.parseProtocolVersion(environ_map.get("GIT_PROTOCOL")),
+                // a cgi server passes the Git-Protocol header as HTTP_GIT_PROTOCOL
+                .protocol_version = server_common.parseProtocolVersion(environ_map.get("GIT_PROTOCOL") orelse environ_map.get("HTTP_GIT_PROTOCOL")),
             }, null);
         },
         .patch => |patch_cmd| switch (repo_kind) {
