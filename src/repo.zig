@@ -1766,7 +1766,15 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                         pub fn run(ctx: @This(), cursor: *DB.Cursor(.read_write)) !void {
                             var moment = try DB.HashMap(.read_write).init(cursor.*);
                             const state = State(.read_write){ .core = ctx.core, .extra = .{ .moment = &moment } };
-                            try server_receive_pack.run(repo_kind, repo_opts, state, ctx.io, ctx.allocator, ctx.reader, ctx.writer, ctx.options, ctx.progress_ctx_maybe);
+                            var applied = server_receive_pack.AppliedRefUpdates.init(ctx.allocator);
+                            defer applied.deinit();
+                            var run_options = ctx.options;
+                            const updates = run_options.applied_ref_updates orelse &applied;
+                            run_options.applied_ref_updates = updates;
+                            try server_receive_pack.run(repo_kind, repo_opts, state, ctx.io, ctx.allocator, ctx.reader, ctx.writer, run_options, ctx.progress_ctx_maybe);
+                            // a push that changed no ref, or that only advertised
+                            // them, leaves no transaction or undo entry behind
+                            if (updates.items.items.len == 0) return error.CancelTransaction;
                             try un.write(repo_opts, state, std.Io.Timestamp.now(ctx.io, .real).toSeconds(), .{ .receive_pack = .{} });
                         }
                     };
@@ -1820,8 +1828,8 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                             var moment = try DB.HashMap(.read_write).init(cursor.*);
                             const state = State(.read_write){ .core = ctx.core, .extra = .{ .moment = &moment } };
                             try server_http_backend.run(repo_kind, repo_opts, state.readOnly(), state, ctx.io, ctx.allocator, ctx.reader, ctx.writer, ctx.response_kind, ctx.options, ctx.progress_ctx_maybe);
-                            // every non-push request returns CancelTransaction,
-                            // so reaching this point means a push committed
+                            // every request but a push that changed a ref returns
+                            // CancelTransaction, so reaching this point means one did
                             try un.write(repo_opts, state, std.Io.Timestamp.now(ctx.io, .real).toSeconds(), .{ .receive_pack = .{} });
                         }
                     };

@@ -272,9 +272,11 @@ pub fn run(
 
             try pkt.sendSideband(response_writer, 1, buf.items);
         }
-    }
 
-    try response_writer.writeAll("0000");
+        // like git, a push with no commands gets no response, since its
+        // client may already have hung up
+        try response_writer.writeAll("0000");
+    }
 
     if (transaction_failure) return error.CancelTransaction;
 
@@ -526,6 +528,14 @@ const ReceivePack = struct {
 
                 const ref_data = line_data[hex_len + 1 + hex_len + 1 ..];
 
+                // oids are compared and stored as text, so only lowercase hex is accepted
+                for ([_][]const u8{ &old_oid, &new_oid }) |oid| {
+                    for (oid) |char| switch (char) {
+                        '0'...'9', 'a'...'f' => {},
+                        else => return error.QueueRefUpdateError,
+                    };
+                }
+
                 try ref_updates.append(arena.allocator(), .{
                     .error_message = null,
                     .skip_update = false,
@@ -558,7 +568,7 @@ const ReceivePack = struct {
         // a delete-only push has no new objects to check, and collecting the
         // verified commits below is not free
         const has_new_oids = for (ref_updates) |*update| {
-            if (!isNullOid(&update.new_oid) and !update.skip_update) break true;
+            if (!isNullOid(&update.new_oid) and update.error_message == null) break true;
         } else false;
 
         // the xit backend checked connectivity as the pack was stored
@@ -577,7 +587,7 @@ const ReceivePack = struct {
                 try markVerifiedCommits(repo_kind, repo_opts, state.readOnly(), io, allocator, &obj_iter, progress_ctx_maybe);
 
                 for (ref_updates) |*update| {
-                    if (!isNullOid(&update.new_oid) and !update.skip_update) {
+                    if (!isNullOid(&update.new_oid) and update.error_message == null) {
                         try obj_iter.include(&update.new_oid);
                     }
                 }
@@ -597,7 +607,7 @@ const ReceivePack = struct {
 
             if (!all_connected) {
                 for (ref_updates) |*update| {
-                    if (isNullOid(&update.new_oid)) continue;
+                    if (isNullOid(&update.new_oid) or update.error_message != null) continue;
 
                     const connected = per_update: {
                         var obj_iter = try obj.ObjectIterator(repo_kind, repo_opts).init(
@@ -650,8 +660,9 @@ const ReceivePack = struct {
                 if (update.error_message == null) {
                     blk: {
                         // the name comes from the client, so it may not be a
-                        // ref at all. applyRefUpdate will reject it below.
-                        if (rf.Ref.initFromPath(update.ref_name, null) == null) break :blk;
+                        // ref at all, and a git repo reads refs as files.
+                        // applyRefUpdate will reject it below.
+                        if (!rf.validateName(update.ref_name) or rf.Ref.initFromPath(update.ref_name, null) == null) break :blk;
 
                         var read_buf: [rf.MAX_REF_CONTENT_SIZE]u8 = undefined;
                         const ref_or_oid = rf.read(repo_kind, repo_opts, state.readOnly(), io, update.ref_name, &read_buf) catch |err| switch (err) {
@@ -831,7 +842,8 @@ const ReceivePack = struct {
                         return "branch is currently checked out";
                     },
                     .unconfigured, .update_instead => {
-                        should_update_worktree = true;
+                        // deleting the branch leaves the worktree as it is
+                        should_update_worktree = !isNullOid(&ref_update.new_oid);
                     },
                 }
             }
@@ -840,7 +852,11 @@ const ReceivePack = struct {
         if (!isNullOid(&ref_update.new_oid)) {
             var object_reader_or_err = obj.ObjectReader(repo_kind, repo_opts).init(state.readOnly(), io, allocator, &ref_update.new_oid);
             if (object_reader_or_err) |*object_reader| {
-                object_reader.deinit();
+                defer object_reader.deinit();
+                if (std.mem.startsWith(u8, name, "refs/heads/") and object_reader.header().kind != .commit) {
+                    try writeError(writer, "refusing to point branch {s} at an object that isn't a commit", .{name});
+                    return "non-commit object";
+                }
             } else |err| switch (err) {
                 error.ObjectNotFound => return "bad pack",
                 else => |e| return e,
@@ -883,7 +899,8 @@ const ReceivePack = struct {
             const fast_forward = if (mrg.getDescendent(repo_kind, repo_opts, state.readOnly(), io, allocator, &ref_update.old_oid, &ref_update.new_oid)) |descendent|
                 std.mem.eql(u8, &descendent, &ref_update.new_oid)
             else |err| switch (err) {
-                error.DescendentNotFound => false,
+                // a branch that points at something other than a commit can't be fast-forwarded
+                error.DescendentNotFound, error.CommitNotFound => false,
                 else => |e| return e,
             };
 

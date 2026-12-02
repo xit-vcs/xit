@@ -358,9 +358,14 @@ fn runService(
         return error.CancelTransaction;
     } else {
         const write_state = write_state_maybe orelse return error.Forbidden;
+        var applied = receive_pack.AppliedRefUpdates.init(allocator);
+        defer applied.deinit();
         try receive_pack.run(repo_kind, repo_opts, write_state, io, allocator, body_reader, writer, .{
             .protocol_version = options.protocol_version,
             .is_stateless = true,
+            .applied_ref_updates = &applied,
         }, progress_ctx_maybe);
+        // a push that changed no ref needs no new transaction either
+        if (applied.items.items.len == 0) return error.CancelTransaction;
     }
 }
