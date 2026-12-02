@@ -6,7 +6,10 @@ pub const HttpState = struct {
     read_request: ?std.http.Client.Request,
     write_request: ?std.http.Client.Request,
     body_writer: ?std.http.BodyWriter,
-    sent_write_request: bool,
+    // where the open request's response body is read from. std hands back
+    // either a reader inside the request or the connection's own, so later
+    // reads use the one it gave.
+    response_body: ?*std.Io.Reader,
     arena: *std.heap.ArenaAllocator,
     allocator: std.mem.Allocator,
 
@@ -28,7 +31,7 @@ pub const HttpState = struct {
             .read_request = null,
             .write_request = null,
             .body_writer = null,
-            .sent_write_request = false,
+            .response_body = null,
             .arena = arena,
             .allocator = allocator,
         };
@@ -52,7 +55,7 @@ pub const HttpState = struct {
             self.write_request = null;
         }
         self.body_writer = null;
-        self.sent_write_request = false;
+        self.response_body = null;
     }
 };
 
@@ -106,9 +109,10 @@ pub const HttpStream = struct {
     ) !usize {
         switch (self.service.method) {
             .GET => return if (self.wire_state.read_request) |*req|
-                try readAny(&req.reader.interface, buffer[0..len]) orelse {
+                try readAny(self.wire_state.response_body orelse unreachable, buffer[0..len]) orelse {
                     req.deinit();
                     self.wire_state.read_request = null;
+                    self.wire_state.response_body = null;
                     return 0;
                 }
             else
@@ -118,7 +122,7 @@ pub const HttpStream = struct {
                     req.deinit();
                     self.wire_state.write_request = null;
                     self.wire_state.body_writer = null;
-                    self.wire_state.sent_write_request = false;
+                    self.wire_state.response_body = null;
                     return 0;
                 }
             else
@@ -143,20 +147,28 @@ pub const HttpStream = struct {
 
         const uri = try std.Uri.parse(request.url);
 
-        var req = try self.wire_state.http_client.request(request.method, uri, .{
+        // the body reader can point into the request, so the request is made
+        // where it stays. a redirect is left to `handleResponse`, since std
+        // would follow it with the url, which is freed by then.
+        self.wire_state.read_request = try self.wire_state.http_client.request(request.method, uri, .{
             .keep_alive = false,
+            .redirect_behavior = .unhandled,
         });
-        errdefer req.deinit();
+        const req = &(self.wire_state.read_request orelse unreachable);
+        errdefer {
+            req.deinit();
+            self.wire_state.read_request = null;
+            self.wire_state.response_body = null;
+        }
 
         try req.sendBodiless();
 
         var response = try req.receiveHead(&.{});
         try self.handleResponse(response.head, true);
-        const out_len = try readAny(response.reader(&.{}), buffer) orelse return error.UnexpectedEndOfStream;
+        const body = response.reader(&.{});
+        self.wire_state.response_body = body;
 
-        self.wire_state.read_request = req;
-
-        return out_len;
+        return try readAny(body, buffer) orelse error.UnexpectedEndOfStream;
     }
 
     fn initWriteRequest(
@@ -166,10 +178,18 @@ pub const HttpStream = struct {
     ) !void {
         const uri = try std.Uri.parse(request.url);
 
-        var req = try self.wire_state.http_client.request(request.method, uri, .{
+        // the body writer keeps a pointer to the request, so the request is
+        // made where it stays. a redirect is left to `handleResponse`, since
+        // std would follow it with the url and headers, which are gone by then.
+        self.wire_state.write_request = try self.wire_state.http_client.request(request.method, uri, .{
             .keep_alive = false,
+            .redirect_behavior = .unhandled,
         });
-        errdefer req.deinit();
+        const req = &(self.wire_state.write_request orelse unreachable);
+        errdefer {
+            req.deinit();
+            self.wire_state.write_request = null;
+        }
 
         req.transfer_encoding = if (request.chunked)
             .chunked
@@ -187,7 +207,6 @@ pub const HttpStream = struct {
         try body_writer.writer.writeAll(buffer);
         try body_writer.flush();
 
-        self.wire_state.write_request = req;
         self.wire_state.body_writer = body_writer;
     }
 
@@ -196,20 +215,18 @@ pub const HttpStream = struct {
         req: *std.http.Client.Request,
         buffer: []u8,
     ) !?usize {
-        var reader = &req.reader.interface;
-
-        if (!self.wire_state.sent_write_request) {
+        const body = self.wire_state.response_body orelse body: {
             var body_writer = self.wire_state.body_writer orelse return error.BodyWriterNotFound;
             try body_writer.end();
 
             var response = try req.receiveHead(&.{});
             try self.handleResponse(response.head, false);
-            reader = response.reader(&.{});
+            const reader = response.reader(&.{});
+            self.wire_state.response_body = reader;
+            break :body reader;
+        };
 
-            self.wire_state.sent_write_request = true;
-        }
-
-        return try readAny(reader, buffer);
+        return try readAny(body, buffer);
     }
 
     fn handleResponse(
