@@ -1097,6 +1097,9 @@ pub fn ObjectIterator(
         // group different versions of the same file when finding deltas.
         name_hash: u32,
         options: ObjectIteratorOptions,
+        // commits whose parents are neither walked nor excluded, because the
+        // other side of a shallow fetch doesn't have them
+        shallows: ?*const std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void) = null,
 
         const OidAndNode = struct {
             oid: [hash.hexLen(repo_opts.hash)]u8,
@@ -1180,7 +1183,7 @@ pub fn ObjectIterator(
 
                     var object = try Object(repo_kind, repo_opts).init(state, self.io, allocator, &next_oid);
                     errdefer object.deinit();
-                    try self.includeContent(object.content, node_depth + 1);
+                    try self.includeContent(&next_oid, object.content, node_depth + 1);
 
                     switch (self.options.kind) {
                         .all => {},
@@ -1197,7 +1200,7 @@ pub fn ObjectIterator(
             return null;
         }
 
-        fn includeContent(self: *ObjectIterator(repo_kind, repo_opts), content: ObjectContent(repo_opts.hash), child_depth: usize) !void {
+        fn includeContent(self: *ObjectIterator(repo_kind, repo_opts), oid: *const [hash.hexLen(repo_opts.hash)]u8, content: ObjectContent(repo_opts.hash), child_depth: usize) !void {
             switch (content) {
                 .blob => {},
                 .tree => |tree_content| switch (self.options.kind) {
@@ -1209,7 +1212,8 @@ pub fn ObjectIterator(
                     .commit => {},
                 },
                 .commit => |commit_content| {
-                    if (commit_content.metadata.parent_oids) |parent_oids| {
+                    const is_shallow = if (self.shallows) |shallows| shallows.contains(oid.*) else false;
+                    if (!is_shallow) if (commit_content.metadata.parent_oids) |parent_oids| {
                         if (self.options.first_parent) {
                             if (parent_oids.len > 0) {
                                 try self.includeAtDepth(&parent_oids[0], child_depth);
@@ -1219,7 +1223,7 @@ pub fn ObjectIterator(
                                 try self.includeAtDepth(parent_oid, child_depth);
                             }
                         }
-                    }
+                    };
                     switch (self.options.kind) {
                         .all => try self.includeAtDepth(&commit_content.tree, child_depth),
                         .commit => {},
@@ -1271,7 +1275,8 @@ pub fn ObjectIterator(
                     .commit => {},
                 },
                 .commit => |commit| {
-                    if (commit.metadata.parent_oids) |parent_oids| {
+                    const is_shallow = if (self.shallows) |shallows| shallows.contains(oid.*) else false;
+                    if (!is_shallow) if (commit.metadata.parent_oids) |parent_oids| {
                         if (self.options.first_parent) {
                             if (parent_oids.len > 0) {
                                 try self.putExcluded(&parent_oids[0]);
@@ -1281,7 +1286,7 @@ pub fn ObjectIterator(
                                 try self.putExcluded(parent_oid);
                             }
                         }
-                    }
+                    };
                     switch (self.options.kind) {
                         .all => if (!try self.isExcluded(&commit.tree)) {
                             try self.exclude(&commit.tree);

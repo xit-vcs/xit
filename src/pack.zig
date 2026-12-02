@@ -1593,6 +1593,8 @@ pub fn PackWriter(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOp
             io: std.Io,
             includes: []const [hash.hexLen(repo_opts.hash)]u8,
             excludes: []const [hash.hexLen(repo_opts.hash)]u8,
+            // in a shallow fetch, the commits whose parents the client doesn't have
+            shallows: ?*const std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
             progress_ctx_maybe: ?repo_opts.ProgressCtx,
         ) !?PackWriter(repo_kind, repo_opts) {
             var self = PackWriter(repo_kind, repo_opts){
@@ -1620,6 +1622,7 @@ pub fn PackWriter(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOp
                 pack_writer: *PackWriter(repo_kind, repo_opts),
                 includes: []const [hash.hexLen(repo_opts.hash)]u8,
                 excludes: []const [hash.hexLen(repo_opts.hash)]u8,
+                shallows: ?*const std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
                 progress_ctx_maybe: ?repo_opts.ProgressCtx,
 
                 pub fn run(ctx: @This(), cursor: *TempDB.Cursor(.read_write)) !void {
@@ -1632,6 +1635,7 @@ pub fn PackWriter(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOp
                     const read_state = rp.Repo(repo_kind, repo_opts).State(.read_only){ .core = pack_writer.core, .extra = .{ .moment = &pack_writer.moment } };
                     var obj_iter = try obj.ObjectIterator(repo_kind, repo_opts).initTemp(read_state, pack_writer.io, pack_writer.allocator, .{ .kind = .all }, exclude_set);
                     defer obj_iter.deinit();
+                    obj_iter.shallows = ctx.shallows;
 
                     for (ctx.excludes) |*oid| {
                         try obj_iter.exclude(oid);
@@ -1667,6 +1671,7 @@ pub fn PackWriter(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOp
                 .pack_writer = &self,
                 .includes = includes,
                 .excludes = excludes,
+                .shallows = shallows,
                 .progress_ctx_maybe = progress_ctx_maybe,
             });
 

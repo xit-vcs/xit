@@ -114,6 +114,7 @@ fn uploadPack(
     defer upload_pack.deinit();
     var our_refs = std.AutoHashMap([hex_len]u8, void).init(allocator);
     defer our_refs.deinit();
+    // the client's shallow commits, and then the ones we tell it are shallow
     var shallow_oids = std.AutoHashMap([hex_len]u8, void).init(allocator);
     defer shallow_oids.deinit();
     var deepen_not = std.AutoHashMap([hex_len]u8, void).init(allocator);
@@ -204,13 +205,13 @@ fn uploadPack(
                 .eof => {},
                 .data => |line| {
                     if (try upload_pack.getCommonCommits(repo_kind, repo_opts, state, io, writer, allocator, stdin_reader, &have_obj, &want_obj, line)) {
-                        try writePack(repo_kind, repo_opts, state, io, allocator, writer, &want_obj, &have_obj, if (upload_pack.no_progress) null else progress_ctx_maybe);
+                        try writePack(repo_kind, repo_opts, state, io, allocator, writer, &want_obj, &have_obj, &shallow_oids, if (upload_pack.no_progress) null else progress_ctx_maybe);
                     }
                 },
                 .flush => {
                     // flush with no negotiation; proceed directly to pack
                     if (try upload_pack.getCommonCommits(repo_kind, repo_opts, state, io, writer, allocator, stdin_reader, &have_obj, &want_obj, null)) {
-                        try writePack(repo_kind, repo_opts, state, io, allocator, writer, &want_obj, &have_obj, if (upload_pack.no_progress) null else progress_ctx_maybe);
+                        try writePack(repo_kind, repo_opts, state, io, allocator, writer, &want_obj, &have_obj, &shallow_oids, if (upload_pack.no_progress) null else progress_ctx_maybe);
                     }
                 },
                 .delim => return error.UnexpectedDelim,
@@ -229,9 +230,11 @@ fn writePack(
     writer: *std.Io.Writer,
     want_obj: *const std.ArrayList([hash.hexLen(repo_opts.hash)]u8),
     have_obj: *const std.ArrayList([hash.hexLen(repo_opts.hash)]u8),
+    // the commits whose parents the client won't have
+    shallow_oids: *const std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
     progress_ctx_maybe: ?repo_opts.ProgressCtx,
 ) !void {
-    var pack_writer_maybe = try pack.PackWriter(repo_kind, repo_opts).init(allocator, state, io, want_obj.items, have_obj.items, progress_ctx_maybe);
+    var pack_writer_maybe = try pack.PackWriter(repo_kind, repo_opts).init(allocator, state, io, want_obj.items, have_obj.items, shallow_oids, progress_ctx_maybe);
     if (pack_writer_maybe) |*pack_writer| {
         defer pack_writer.deinit();
 
@@ -371,7 +374,7 @@ const UploadPack = struct {
         comptime hex_len: usize,
         writer: *std.Io.Writer,
         boundary_oids: []const [hex_len]u8,
-        shallow_oids: *const std.AutoHashMap([hex_len]u8, void),
+        shallow_oids: *std.AutoHashMap([hex_len]u8, void),
         not_shallow_oids: *std.AutoHashMap([hex_len]u8, void),
     ) !void {
         for (boundary_oids) |oid| {
@@ -380,6 +383,7 @@ const UploadPack = struct {
 
             if (!shallow_oids.contains(oid)) {
                 try writePktResponse(writer, self.writer_use_sideband, "shallow {s}", .{&oid});
+                try shallow_oids.put(oid, {});
             }
         }
     }
@@ -427,7 +431,7 @@ const UploadPack = struct {
         state: rp.Repo(repo_kind, repo_opts).State(.read_only),
         io: std.Io,
         allocator: std.mem.Allocator,
-        shallow_oids: *const std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
+        shallow_oids: *std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
         deepen_not: *const std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
         want_obj: *std.ArrayList([hash.hexLen(repo_opts.hash)]u8),
     ) !void {
@@ -519,7 +523,7 @@ const UploadPack = struct {
         allocator: std.mem.Allocator,
         our_refs: *std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
         depth: usize,
-        shallow_oids: *const std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
+        shallow_oids: *std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
         want_obj: *std.ArrayList([hash.hexLen(repo_opts.hash)]u8),
     ) !void {
         const hex_len = comptime hash.hexLen(repo_opts.hash);
@@ -561,6 +565,7 @@ const UploadPack = struct {
                 if (depth_iter.depth == depth) {
                     if (!shallow_oids.contains(object.oid) and !not_shallow_oids.contains(object.oid)) {
                         try writePktResponse(writer, self.writer_use_sideband, "shallow {s}", .{&object.oid});
+                        try shallow_oids.put(object.oid, {});
                     }
                 } else {
                     try not_shallow_oids.put(object.oid, {});
@@ -578,6 +583,7 @@ const UploadPack = struct {
                 if (depth_iter.depth == max_depth) {
                     if (!shallow_oids.contains(object.oid) and !not_shallow_oids.contains(object.oid)) {
                         try writePktResponse(writer, self.writer_use_sideband, "shallow {s}", .{&object.oid});
+                        try shallow_oids.put(object.oid, {});
                     }
                 } else {
                     try not_shallow_oids.put(object.oid, {});
@@ -597,7 +603,7 @@ const UploadPack = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
         our_refs: *std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
-        shallow_oids: *const std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
+        shallow_oids: *std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
         deepen_not: *const std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
         want_obj: *std.ArrayList([hash.hexLen(repo_opts.hash)]u8),
     ) !bool {
@@ -842,7 +848,7 @@ const UploadPack = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
         our_refs: *std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
-        shallow_oids: *const std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
+        shallow_oids: *std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
         deepen_not: *const std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
         want_obj: *std.ArrayList([hex_len]u8),
     ) !void {
@@ -1374,6 +1380,7 @@ fn uploadPackV2(
     defer upload_pack.deinit();
     var our_refs = std.AutoHashMap([hex_len]u8, void).init(allocator);
     defer our_refs.deinit();
+    // the client's shallow commits, and then the ones we tell it are shallow
     var shallow_oids = std.AutoHashMap([hex_len]u8, void).init(allocator);
     defer shallow_oids.deinit();
     var deepen_not = std.AutoHashMap([hex_len]u8, void).init(allocator);
@@ -1413,7 +1420,7 @@ fn uploadPackV2(
             try upload_pack.sendShallowInfo(hex_len, writer, repo_kind, repo_opts, state, io, allocator, &our_refs, &shallow_oids, &deepen_not, &want_obj);
 
             try writePktResponse(writer, upload_pack.writer_use_sideband, "packfile\n", .{});
-            try writePack(repo_kind, repo_opts, state, io, allocator, writer, &want_obj, &have_obj, if (upload_pack.no_progress) null else progress_ctx_maybe);
+            try writePack(repo_kind, repo_opts, state, io, allocator, writer, &want_obj, &have_obj, &shallow_oids, if (upload_pack.no_progress) null else progress_ctx_maybe);
             break :upload_pack;
         },
     }

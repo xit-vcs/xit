@@ -383,7 +383,7 @@ pub fn WireTransport(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.Rep
             try stream.write(allocator, buffer.items.ptr, buffer.items.len);
 
             if (need_pack) {
-                var pack_writer_maybe = try pack.PackWriter(repo_kind, repo_opts).init(allocator, state, io, git_push.includes.items, git_push.excludes.items, self.opts.progress_ctx);
+                var pack_writer_maybe = try pack.PackWriter(repo_kind, repo_opts).init(allocator, state, io, git_push.includes.items, git_push.excludes.items, null, self.opts.progress_ctx);
                 if (pack_writer_maybe) |*pack_writer| {
                     defer pack_writer.deinit();
 

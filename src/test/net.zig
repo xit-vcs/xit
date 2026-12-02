@@ -1357,6 +1357,21 @@ fn testClone(
             hello_txt.close(io);
         }
 
+        // the first commit is below the depth, so it must not have been sent
+        {
+            var process = try std.process.spawn(io, .{
+                .argv = &.{ "git", "cat-file", "-e", &first },
+                .cwd = .{ .path = client_path },
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            });
+            const term = try process.wait(io);
+            if (term != .exited or term.exited == 0) {
+                return error.ShallowCloneHasTooMuch;
+            }
+        }
+
         // make a third commit on the server
         {
             _ = try commitServer(&server_repo, io, allocator, .{ .files = &.{.{ .path = "extra.txt", .content = "extra content" }} }, .{ .message = "add extra file" });
@@ -1384,6 +1399,21 @@ fn testClone(
         {
             const extra_txt = try temp.dir.openFile(io, "client/extra.txt", .{});
             extra_txt.close(io);
+        }
+
+        // unshallowing must have sent the first commit
+        {
+            var process = try std.process.spawn(io, .{
+                .argv = &.{ "git", "cat-file", "-e", &first },
+                .cwd = .{ .path = client_path },
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .inherit,
+            });
+            const term = try process.wait(io);
+            if (term != .exited or term.exited != 0) {
+                return error.GitCommandFailed;
+            }
         }
 
         // delete client and clone again with --shallow-since
