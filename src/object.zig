@@ -622,6 +622,14 @@ pub fn ObjectReader(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.Repo
             allocator: std.mem.Allocator,
             oid: *const [hash.hexLen(repo_opts.hash)]u8,
         ) !ObjectReader(repo_kind, repo_opts) {
+            // the oid can come from a client. a git repo turns it into a path,
+            // so anything but hex could name a file outside the objects dir,
+            // and oids are compared as text, so uppercase would never match.
+            for (oid) |char| switch (char) {
+                '0'...'9', 'a'...'f' => {},
+                else => return error.ObjectNotFound,
+            };
+
             const buffer = try allocator.alloc(u8, repo_opts.read_size);
             errdefer allocator.free(buffer);
 

@@ -784,7 +784,8 @@ const ReceivePack = struct {
 
         const is_funny_ref = if (std.mem.startsWith(u8, name, "refs/")) blk: {
             const name_after_refs = name["refs/".len..];
-            break :blk !rf.validateName(name_after_refs) or
+            // the whole name, so its length limit matches the commands that name refs
+            break :blk !rf.validateName(name) or
                 (!isNullOid(&ref_update.new_oid) and std.mem.findScalar(u8, name_after_refs, '/') == null) or
                 // a name that doesn't parse as a ref can't be read or written
                 rf.Ref.initFromPath(name, null) == null;

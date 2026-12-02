@@ -660,7 +660,8 @@ const UploadPack = struct {
                     if (self.allow_ref_in_want and std.mem.startsWith(u8, arg, "want-ref ")) {
                         const refname_nons = arg["want-ref ".len..];
 
-                        const ref_val = rf.Ref.initFromPath(refname_nons, null) orelse {
+                        // the name comes from the client, and a git repo reads refs as files
+                        const ref_val = (if (rf.validateName(refname_nons)) rf.Ref.initFromPath(refname_nons, null) else null) orelse {
                             try writePktError(writer, self.writer_use_sideband, "unknown ref {s}", .{refname_nons});
                             return error.ClientError;
                         };
@@ -708,10 +709,7 @@ const UploadPack = struct {
                         continue;
                     }
 
-                    if (try processShallow(repo_kind, repo_opts, state, io, allocator, arg)) |oid| {
-                        try shallow_oids.put(oid, {});
-                        continue;
-                    }
+                    if (try processShallow(repo_kind, repo_opts, state, io, allocator, arg, shallow_oids)) continue;
                     if (try processDeepen(arg)) |val| {
                         self.depth = val;
                         continue;
@@ -887,10 +885,7 @@ const UploadPack = struct {
                 .response_end => return error.UnexpectedResponseEnd,
             };
 
-            if (try processShallow(repo_kind, repo_opts, state, io, allocator, line)) |oid| {
-                try shallow_oids.put(oid, {});
-                continue;
-            }
+            if (try processShallow(repo_kind, repo_opts, state, io, allocator, line, shallow_oids)) continue;
             if (try processDeepen(line)) |val| {
                 self.depth = val;
                 continue;
@@ -1074,7 +1069,8 @@ const UploadPack = struct {
     }
 };
 
-const infinite_depth: usize = std.math.maxInt(usize);
+// git's INFINITE_DEPTH, which a client sends as the depth to unshallow
+const infinite_depth: usize = 0x7fffffff;
 
 const MultiAck = enum(u8) { none = 0, multi_ack = 1, multi_ack_detailed = 2 };
 
@@ -1799,6 +1795,9 @@ fn objectExists(
     return true;
 }
 
+// returns whether `line` is a shallow line, and puts the commit it names in
+// `shallow_oids`. like git, a commit we don't have is skipped, since the
+// client may have made its shallow clone elsewhere.
 fn processShallow(
     comptime repo_kind: rp.RepoKind,
     comptime repo_opts: rp.RepoOpts(repo_kind),
@@ -1806,20 +1805,20 @@ fn processShallow(
     io: std.Io,
     allocator: std.mem.Allocator,
     line: []const u8,
-) !?[hash.hexLen(repo_opts.hash)]u8 {
+    shallow_oids: *std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
+) !bool {
     const hex_len = comptime hash.hexLen(repo_opts.hash);
-    if (std.mem.startsWith(u8, line, "shallow ")) {
-        const arg = line["shallow ".len..];
-        if (arg.len < hex_len) return error.InvalidShallowLine;
-        var obj_rdr = obj.ObjectReader(repo_kind, repo_opts).init(state, io, allocator, arg[0..hex_len]) catch |err| switch (err) {
-            error.ObjectNotFound => return null,
-            else => |e| return e,
-        };
-        defer obj_rdr.deinit();
-        if (obj_rdr.header().kind != .commit) return error.InvalidShallowObject;
-        return arg[0..hex_len].*;
-    }
-    return null;
+    if (!std.mem.startsWith(u8, line, "shallow ")) return false;
+    const arg = line["shallow ".len..];
+    if (arg.len < hex_len) return error.InvalidShallowLine;
+    var obj_rdr = obj.ObjectReader(repo_kind, repo_opts).init(state, io, allocator, arg[0..hex_len]) catch |err| switch (err) {
+        error.ObjectNotFound => return true,
+        else => |e| return e,
+    };
+    defer obj_rdr.deinit();
+    if (obj_rdr.header().kind != .commit) return error.InvalidShallowObject;
+    try shallow_oids.put(arg[0..hex_len].*, {});
+    return true;
 }
 
 fn processDeepen(line: []const u8) !?usize {
@@ -1851,6 +1850,8 @@ fn processDeepenNot(
 ) !?[hash.hexLen(repo_opts.hash)]u8 {
     if (std.mem.startsWith(u8, line, "deepen-not ")) {
         const arg = line["deepen-not ".len..];
+        // the name comes from the client, and a git repo reads refs as files
+        if (!rf.validateName(arg)) return error.DeepenNotIsNotRef;
         // resolve as full ref path, then branch, then tag
         const oid = if (rf.Ref.initFromPath(arg, null)) |ref|
             try rf.readRecur(repo_kind, repo_opts, state, io, .{ .ref = ref })
