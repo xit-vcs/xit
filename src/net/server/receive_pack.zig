@@ -807,6 +807,13 @@ const ReceivePack = struct {
             return "funny refname";
         }
 
+        // only branches and tags are advertised, so a ref anywhere else
+        // couldn't be fetched, and pushing it again would fail
+        if (!std.mem.startsWith(u8, name, "refs/heads/") and !std.mem.startsWith(u8, name, "refs/tags/")) {
+            try writeError(writer, "refusing to update {s}: only branches and tags can be pushed", .{name});
+            return "unsupported ref";
+        }
+
         // ahead of the stale check, so a stale push learns it can never land
         if (listedBranch(self.locked_branches, name)) |branch| {
             try writeError(writer, "refusing to update {s}, which you may not push to directly", .{branch});
