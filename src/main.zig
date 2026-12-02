@@ -766,6 +766,7 @@ fn runCommand(
                 .suffix = suffix,
                 .query_string = environ_map.get("QUERY_STRING") orelse "",
                 .content_type = environ_map.get("CONTENT_TYPE") orelse "",
+                .content_encoding = environ_map.get("HTTP_CONTENT_ENCODING") orelse "",
                 .has_remote_user = environ_map.get("REMOTE_USER") != null,
                 .protocol_version = server_common.parseProtocolVersion(environ_map.get("GIT_PROTOCOL")),
             }, null);

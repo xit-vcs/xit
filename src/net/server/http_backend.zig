@@ -18,6 +18,8 @@ pub const Options = struct {
     suffix: []const u8,
     query_string: []const u8,
     content_type: []const u8,
+    // the request's Content-Encoding, empty when it had none
+    content_encoding: []const u8,
     has_remote_user: bool,
     protocol_version: common.ProtocolVersion,
 };
@@ -316,6 +318,22 @@ fn runService(
         return error.UnsupportedMediaType;
     }
 
+    // git gzips larger request bodies
+    const is_gzip = std.ascii.eqlIgnoreCase(options.content_encoding, "gzip") or std.ascii.eqlIgnoreCase(options.content_encoding, "x-gzip");
+    if (!is_gzip and options.content_encoding.len > 0 and !std.ascii.eqlIgnoreCase(options.content_encoding, "identity")) {
+        try httpStatus(response_kind, writer, 415, "Unsupported Media Type");
+        try writeNocacheHeaders(writer);
+        try finishHeaders(response_kind, writer);
+        return error.UnsupportedMediaType;
+    }
+    const window: []u8 = if (is_gzip) try allocator.alloc(u8, std.compress.flate.max_window_len) else &.{};
+    defer allocator.free(window);
+    var decompress: std.compress.flate.Decompress = undefined;
+    const body_reader = if (is_gzip) blk: {
+        decompress = .init(reader, .gzip, window);
+        break :blk &decompress.reader;
+    } else reader;
+
     // response headers
     var result_ct_buf: [64]u8 = undefined;
     const result_ct = std.mem.print(&result_ct_buf, "application/x-git-{s}-result", .{service}) catch return error.BadRequest;
@@ -326,7 +344,7 @@ fn runService(
 
     // dispatch
     if (is_upload) {
-        try upload_pack.run(repo_kind, repo_opts, state, io, allocator, reader, writer, .{
+        try upload_pack.run(repo_kind, repo_opts, state, io, allocator, body_reader, writer, .{
             .protocol_version = options.protocol_version,
             .is_stateless = true,
         }, progress_ctx_maybe);
@@ -334,7 +352,7 @@ fn runService(
         return error.CancelTransaction;
     } else {
         const write_state = write_state_maybe orelse return error.Forbidden;
-        try receive_pack.run(repo_kind, repo_opts, write_state, io, allocator, reader, writer, .{
+        try receive_pack.run(repo_kind, repo_opts, write_state, io, allocator, body_reader, writer, .{
             .protocol_version = options.protocol_version,
             .is_stateless = true,
         }, progress_ctx_maybe);
