@@ -334,10 +334,15 @@ const segment_max_size = 64 * 1024 * 1024;
 // open segment files, kept in the repo's core so that reading or writing many
 // chunks reuses a few handles instead of opening a file per chunk or object
 pub const SegmentFiles = struct {
-    // most recently used first, so the last handle is the one replaced
+    // handles for reading, most recently used first, so the last handle is the
+    // one replaced
     handles: [16]?Handle = @splat(null),
-    // the segment appended to since it was last synced
-    unsynced: ?u32 = null,
+    // the handle records are appended through. it is kept apart from the
+    // read handles, so the only segment that can hold unsynced records is
+    // never closed by a read.
+    writer: ?Handle = null,
+    // whether the writer's segment was appended to since it was last synced
+    unsynced: bool = false,
     // while above zero, writeChunks leaves syncing to the bulk writer that raised it
     sync_deferrals: u32 = 0,
     // the highest segment number known to exist, listed from the directory when
@@ -357,12 +362,12 @@ pub const SegmentFiles = struct {
 
     pub fn deinit(self: *SegmentFiles, io: std.Io) void {
         for (self.handles) |handle_maybe| if (handle_maybe) |handle| handle.file.close(io);
+        if (self.writer) |writer| writer.file.close(io);
     }
 };
 
-// the open handle of a segment file, opening it if needed, and creating it
-// when `create` is set
-pub fn segmentFile(segments: *SegmentFiles, io: std.Io, repo_dir: std.Io.Dir, number: u32, create: bool) !std.Io.File {
+// the open handle of a segment file for reading, opening it if needed
+pub fn segmentFile(segments: *SegmentFiles, io: std.Io, repo_dir: std.Io.Dir, number: u32) !std.Io.File {
     for (segments.handles, 0..) |handle_maybe, index| {
         const handle = handle_maybe orelse break;
         if (handle.number != number) continue;
@@ -371,9 +376,29 @@ pub fn segmentFile(segments: *SegmentFiles, io: std.Io, repo_dir: std.Io.Dir, nu
     }
 
     var path_buffer: [32]u8 = undefined;
+    const file = try repo_dir.openFile(io, try std.mem.print(&path_buffer, "segments/{d}", .{number}), .{});
+    const last = segments.handles.len - 1;
+    if (segments.handles[last]) |handle| handle.file.close(io);
+    std.mem.copyBackwards(?SegmentFiles.Handle, segments.handles[1..], segments.handles[0..last]);
+    segments.handles[0] = .{ .number = number, .file = file };
+    return file;
+}
+
+// the handle to append to a segment through, creating the segment if needed.
+// the segment appended to before is synced first, so moving on never leaves
+// records unsynced in a closed file.
+pub fn appendFile(segments: *SegmentFiles, io: std.Io, repo_dir: std.Io.Dir, number: u32) !std.Io.File {
+    if (segments.writer) |writer| {
+        if (writer.number == number) return writer.file;
+        try syncSegment(segments, io);
+        writer.file.close(io);
+        segments.writer = null;
+    }
+
+    var path_buffer: [32]u8 = undefined;
     const path = try std.mem.print(&path_buffer, "segments/{d}", .{number});
     const file = repo_dir.openFile(io, path, .{ .mode = .read_write }) catch |err| switch (err) {
-        error.FileNotFound => if (create) new: {
+        error.FileNotFound => new: {
             try repo_dir.createDirPath(io, "segments");
             const new_file = try repo_dir.createFile(io, path, .{ .read = true, .truncate = false });
             errdefer new_file.close(io);
@@ -383,34 +408,20 @@ pub fn segmentFile(segments: *SegmentFiles, io: std.Io, repo_dir: std.Io.Dir, nu
             try fs.syncDir(io, segments_dir);
             try fs.syncDir(io, repo_dir);
             break :new new_file;
-        } else return err,
+        },
         else => |e| return e,
     };
-    errdefer file.close(io);
-
-    const last = segments.handles.len - 1;
-    if (segments.handles[last]) |handle| {
-        if (segments.unsynced) |unsynced| if (unsynced == handle.number) try syncSegment(segments, io);
-        handle.file.close(io);
-    }
-    std.mem.copyBackwards(?SegmentFiles.Handle, segments.handles[1..], segments.handles[0..last]);
-    segments.handles[0] = .{ .number = number, .file = file };
+    segments.writer = .{ .number = number, .file = file };
     return file;
 }
 
 // sync the segment appended to since it was last synced, if any. a bulk writer
 // that raised `sync_deferrals` calls this before its transaction can commit.
 pub fn syncSegment(segments: *SegmentFiles, io: std.Io) !void {
-    const number = segments.unsynced orelse return;
-    for (segments.handles) |handle_maybe| {
-        const handle = handle_maybe orelse break;
-        if (handle.number != number) continue;
-        try handle.file.sync(io);
-        segments.unsynced = null;
-        return;
-    }
-    // a handle is synced before it is replaced, so the unsynced segment is always open
-    unreachable;
+    const writer = segments.writer orelse return;
+    if (!segments.unsynced) return;
+    try writer.file.sync(io);
+    segments.unsynced = false;
 }
 
 // the segment records are appended to, the end of its file, and the bytes
@@ -445,21 +456,21 @@ pub fn appendRecord(
             defer allocator.free(list);
             break :listed if (list.len == 0) 0 else list[list.len - 1].number;
         };
-        while (segmentFile(segments, io, repo_dir, try std.math.add(u32, number, 1), false)) |_| number += 1 else |err| if (err != error.FileNotFound) return err;
-        break :found Tail{ .number = number, .end = try (try segmentFile(segments, io, repo_dir, number, true)).length(io) };
+        while (segmentFile(segments, io, repo_dir, try std.math.add(u32, number, 1))) |_| number += 1 else |err| if (err != error.FileNotFound) return err;
+        break :found Tail{ .number = number, .end = try (try appendFile(segments, io, repo_dir, number)).length(io) };
     };
 
-    // a record that doesn't fit starts the next segment, and the full one is synced
+    // a record that doesn't fit starts the next segment, and appendFile
+    // syncs the full one
     if (tail.end + record.len > segment_max_size) {
-        try syncSegment(segments, io);
         if (tail.uncounted > 0) try addRecordBytes(repo_opts, state, tail.number, tail.uncounted);
         tail = .{ .number = try std.math.add(u32, tail.number, 1), .end = 0 };
     }
 
-    const file = try segmentFile(segments, io, repo_dir, tail.number, true);
+    const file = try appendFile(segments, io, repo_dir, tail.number);
     segments.highest = tail.number;
     try file.writePositionalAll(io, record, tail.end);
-    segments.unsynced = tail.number;
+    segments.unsynced = true;
     tail_maybe.* = .{ .number = tail.number, .end = tail.end + record.len, .uncounted = tail.uncounted + record.len };
     return @as(u64, tail.number) << 32 | tail.end;
 }
@@ -695,7 +706,7 @@ pub const max_record_len = record_size_len + chunk_record_header_size + large_ch
 
 // the length of the record at `location`, its size included
 pub fn segmentRecordLength(segments: *SegmentFiles, io: std.Io, repo_dir: std.Io.Dir, location: u64) !u64 {
-    const file = try segmentFile(segments, io, repo_dir, @intCast(location >> 32), false);
+    const file = try segmentFile(segments, io, repo_dir, @intCast(location >> 32));
     var size: [record_size_len]u8 = undefined;
     if (try file.readPositionalAll(io, &size, location & std.math.maxInt(u32)) != size.len) return error.WrongChunkSize;
     const record_len = record_size_len + @as(u64, std.mem.readInt(u32, &size, .big));
@@ -714,7 +725,7 @@ pub fn readSegmentRecord(
     buffer: *[max_record_len]u8,
 ) !struct { []const u8, hash.HashInt(repo_opts.hash) } {
     const record = buffer[0..try segmentRecordLength(segments, io, repo_dir, location)];
-    const file = try segmentFile(segments, io, repo_dir, @intCast(location >> 32), false);
+    const file = try segmentFile(segments, io, repo_dir, @intCast(location >> 32));
     if (try file.readPositionalAll(io, record, location & std.math.maxInt(u32)) != record.len) return error.WrongChunkSize;
     return .{ record, hash.bytesToInt(repo_opts.hash, record[record_size_len + @sizeOf(CompressKind) ..][0..comptime hash.byteLen(repo_opts.hash)]) };
 }
@@ -725,6 +736,7 @@ pub fn deleteSegments(segments: *SegmentFiles, io: std.Io, repo_dir: std.Io.Dir,
     try syncSegment(segments, io);
     segments.deinit(io);
     segments.handles = @splat(null);
+    segments.writer = null;
     for (old) |segment| {
         var path_buffer: [32]u8 = undefined;
         repo_dir.deleteFile(io, try std.mem.print(&path_buffer, "segments/{d}", .{segment.number})) catch |err| switch (err) {
@@ -942,7 +954,7 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
                         // read gets the record and its size, unless the file ends
                         // first
                         const read_buffer = self.record_buffer[0 .. record_size_len + chunk_record_header_size + chunk_size];
-                        const file = try segmentFile(&self.core.segment_files, self.io, self.core.repo_dir, @intCast(location >> 32), false);
+                        const file = try segmentFile(&self.core.segment_files, self.io, self.core.repo_dir, @intCast(location >> 32));
                         const read_len = try file.readPositionalAll(self.io, read_buffer, location & std.math.maxInt(u32));
                         if (read_len < record_size_len) return error.WrongChunkSize;
                         const record_size = std.mem.readInt(u32, read_buffer[0..record_size_len], .big);

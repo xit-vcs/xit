@@ -389,7 +389,7 @@ fn pruneWithSets(
     // nothing is copied.
     const highest = listed[listed.len - 1].number;
     const destination = if (old_segments.items[old_segments.items.len - 1].number == highest) try std.math.add(u32, highest, 1) else highest;
-    _ = try chunk.segmentFile(segments, io, repo_dir, destination, true);
+    _ = try chunk.appendFile(segments, io, repo_dir, destination);
     segments.highest = destination;
 
     try report(repo_opts, io, progress_ctx_maybe, .{ .start = .{ .kind = .rewriting_segments, .estimated_total_items = @intCast(to_copy) } });
