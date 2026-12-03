@@ -1766,6 +1766,15 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                         pub fn run(ctx: @This(), cursor: *DB.Cursor(.read_write)) !void {
                             var moment = try DB.HashMap(.read_write).init(cursor.*);
                             const state = State(.read_write){ .core = ctx.core, .extra = .{ .moment = &moment } };
+
+                            // a push that fails gives back what it appended to
+                            // the segments. an error from here means the
+                            // transaction can't commit, and the lock is still
+                            // held, so nothing names those records.
+                            const segments = try chunk.listSegments(ctx.io, ctx.allocator, ctx.core.repo_dir);
+                            defer ctx.allocator.free(segments);
+                            errdefer chunk.truncateSegments(&ctx.core.segment_files, ctx.io, ctx.allocator, ctx.core.repo_dir, segments) catch {};
+
                             var applied = server_receive_pack.AppliedRefUpdates.init(ctx.allocator);
                             defer applied.deinit();
                             var run_options = ctx.options;
@@ -1827,6 +1836,13 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                         pub fn run(ctx: @This(), cursor: *DB.Cursor(.read_write)) !void {
                             var moment = try DB.HashMap(.read_write).init(cursor.*);
                             const state = State(.read_write){ .core = ctx.core, .extra = .{ .moment = &moment } };
+
+                            // a push that fails gives back what it appended to
+                            // the segments, as in `receivePack`
+                            const segments = try chunk.listSegments(ctx.io, ctx.allocator, ctx.core.repo_dir);
+                            defer ctx.allocator.free(segments);
+                            errdefer chunk.truncateSegments(&ctx.core.segment_files, ctx.io, ctx.allocator, ctx.core.repo_dir, segments) catch {};
+
                             try server_http_backend.run(repo_kind, repo_opts, state.readOnly(), state, ctx.io, ctx.allocator, ctx.reader, ctx.writer, ctx.response_kind, ctx.options, ctx.progress_ctx_maybe);
                             // every request but a push that changed a ref returns
                             // CancelTransaction, so reaching this point means one did

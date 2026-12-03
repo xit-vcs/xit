@@ -24,8 +24,8 @@ You're looking at xit, a version control system. It's pronounced like "zit" (or 
   * currently shows log, status, config, and undo
   * [read more](docs/tui.md) about the TUI
 * store large/binary files efficiently
-  * uses content-defined chunking to deltify large files
-  * doesn't compress files that don't benefit from it
+  * deduplicates large files with content-defined chunking
+  * uses the same algorithm as HuggingFace's [Xet](https://huggingface.co/docs/hub/xet/index)
   * [read more](docs/chunk.md) about chunking
 * universal undo
   * any change to the repo can be cleanly undone from the TUI

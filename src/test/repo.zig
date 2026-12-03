@@ -4876,6 +4876,79 @@ test "segment chunks survive undo and a failed transaction" {
     try expectRecordBytesCounted(opts, &repo, io, allocator);
 }
 
+test "a failed transaction gives back what it appended to the segments" {
+    const chunk = @import("../chunk.zig");
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const opts: rp.RepoOpts(.xit) = .{ .is_test = true };
+    const DB = rp.Repo(.xit, opts).DB;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const temp_path = try temp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(temp_path);
+    const work_path = try std.Io.Dir.path.join(allocator, &.{ temp_path, "repo" });
+    defer allocator.free(work_path);
+    var repo = try rp.Repo(.xit, opts).init(io, allocator, .{ .path = work_path });
+    defer repo.deinit(io, allocator);
+
+    // three unrelated multi-chunk blobs, so none shares a chunk with another
+    const content = try allocator.alloc(u8, 600_000);
+    defer allocator.free(content);
+    var prng = std.Random.DefaultPrng.init(600_000);
+    prng.random().bytes(content);
+    const kept = content[0..200_000];
+    const failed = content[200_000..400_000];
+    const later = content[400_000..];
+
+    try addFile(.xit, opts, &repo, io, allocator, "kept", kept);
+    _ = try repo.commit(io, allocator, .{ .message = "kept" });
+    const segment_before = try repo.core.repo_dir.readFileAlloc(io, "segments/0", allocator, .limited(content.len * 2));
+    defer allocator.free(segment_before);
+
+    // the failed write appends to the segment there is and to a second one,
+    // as a write long enough to fill the first would
+    const Ctx = struct {
+        core: *rp.Repo(.xit, opts).Core,
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        content: []const u8,
+
+        pub fn run(ctx: @This(), cursor: *DB.Cursor(.read_write)) !void {
+            var moment = try DB.HashMap(.read_write).init(cursor.*);
+            const state = rp.Repo(.xit, opts).State(.read_write){ .core = ctx.core, .extra = .{ .moment = &moment } };
+            const segments = try chunk.listSegments(ctx.io, ctx.allocator, ctx.core.repo_dir);
+            defer ctx.allocator.free(segments);
+            errdefer chunk.truncateSegments(&ctx.core.segment_files, ctx.io, ctx.allocator, ctx.core.repo_dir, segments) catch {};
+
+            const half = ctx.content.len / 2;
+            var reader = std.Io.Reader.fixed(ctx.content[0..half]);
+            var oid: [hash.byteLen(opts.hash)]u8 = undefined;
+            try obj.writeObject(.xit, opts, state, ctx.io, ctx.allocator, &reader, .{ .kind = .blob, .size = half }, &oid);
+            try ctx.core.repo_dir.writeFile(ctx.io, .{ .sub_path = "segments/1", .data = "" });
+            reader = std.Io.Reader.fixed(ctx.content[half..]);
+            try obj.writeObject(.xit, opts, state, ctx.io, ctx.allocator, &reader, .{ .kind = .blob, .size = ctx.content.len - half }, &oid);
+            try std.testing.expect((try ctx.core.repo_dir.statFile(ctx.io, "segments/0", .{})).size > segments[0].size);
+            try std.testing.expect((try ctx.core.repo_dir.statFile(ctx.io, "segments/1", .{})).size > 0);
+            return error.Cancelled;
+        }
+    };
+    const history = try DB.ArrayList(.read_write).init(repo.core.db.rootCursor());
+    try std.testing.expectError(error.Cancelled, history.appendContext(
+        .{ .slot = try history.getSlot(-1) },
+        Ctx{ .core = &repo.core, .io = io, .allocator = allocator, .content = failed },
+    ));
+    const segment_after = try repo.core.repo_dir.readFileAlloc(io, "segments/0", allocator, .limited(content.len * 2));
+    defer allocator.free(segment_after);
+    try std.testing.expectEqualSlices(u8, segment_before, segment_after);
+    try std.testing.expectError(error.FileNotFound, repo.core.repo_dir.access(io, "segments/1", .{}));
+
+    // the next write goes on in the first segment, where the kept one ended
+    try addFile(.xit, opts, &repo, io, allocator, "later", later);
+    _ = try repo.commit(io, allocator, .{ .message = "later" });
+    try expectRecordBytesCounted(opts, &repo, io, allocator);
+    try std.testing.expectError(error.FileNotFound, repo.core.repo_dir.access(io, "segments/1", .{}));
+}
+
 // every segment's count is the bytes of the records the map names in it
 fn expectRecordBytesCounted(comptime opts: rp.RepoOpts(.xit), repo: *rp.Repo(.xit, opts), io: std.Io, allocator: std.mem.Allocator) !void {
     const chunk = @import("../chunk.zig");

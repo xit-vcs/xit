@@ -65,6 +65,11 @@
 //! since one opened earlier may read through an older moment: every repo holds
 //! .xit/reader-lock shared, and gc deletes only if it can take it exclusively.
 //!
+//! a writer whose transaction failed may take back what it appended while it
+//! still holds the write lock (truncateSegments), since nothing else can have
+//! seen it. that is the one case where bytes in a segment go away without gc
+//! and where a segment number is reused.
+//!
 //! how objects are written: boundaries are chosen from the content, so an edit
 //! only disturbs the chunks around it. a gear hash rolls over the bytes,
 //! starting over with each chunk, and once a chunk has min_size bytes it is cut
@@ -350,6 +355,9 @@ pub const SegmentFiles = struct {
     // have started a segment, but never ahead of it, since segment numbers are
     // never reused, no other repo's gc deletes while this one is open, and
     // this one's gc only deletes segments below the one it sets this to.
+    // truncateSegments does delete the highest ones and frees their numbers,
+    // but only segments made under the write lock it still holds, which no
+    // other repo has listed, and it clears this.
     highest: ?u32 = null,
     // the bytes that may still be appended, set by a host that limits the
     // repo's size, since it can only check the size between objects
@@ -744,6 +752,27 @@ pub fn deleteSegments(segments: *SegmentFiles, io: std.Io, repo_dir: std.Io.Dir,
             else => |e| return e,
         };
     }
+}
+
+// cut the segments back to how `before` lists them: segments made since are
+// deleted, and the last one listed loses what was appended to it. only a
+// writer whose transaction can no longer commit may do this, while it still
+// holds the write lock, since then no moment names a record that goes and no
+// other repo has read one.
+pub fn truncateSegments(segments: *SegmentFiles, io: std.Io, allocator: std.mem.Allocator, repo_dir: std.Io.Dir, before: []const Segment) !void {
+    const after = try listSegments(io, allocator, repo_dir);
+    defer allocator.free(after);
+    // none of what was appended is kept, so none of it is synced, and the
+    // highest segment is found again
+    segments.unsynced = false;
+    segments.highest = null;
+    try deleteSegments(segments, io, repo_dir, after[before.len..]);
+    if (before.len == 0) return;
+    const last = before[before.len - 1];
+    var path_buffer: [32]u8 = undefined;
+    const file = try repo_dir.openFile(io, try std.mem.print(&path_buffer, "segments/{d}", .{last.number}), .{ .mode = .read_write });
+    defer file.close(io);
+    try file.setLength(io, last.size);
 }
 
 // check a chunk record against the expected size and its chunk hash, and
