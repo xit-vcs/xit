@@ -7,8 +7,8 @@
             .hash = "xitdb-0.0.0-EEFkxtZDBwDk8bPr7bcdphytCQpjvllSKeQoDVsybjdm",
         },
         .xitui = .{
-            .url = "git+https://github.com/xit-vcs/xitui#db49911190a52a5d4392adcf5f6c5ed5d96170f2",
-            .hash = "xitui-0.0.0--YPVyFrkAwD8t-5_R6DmgQjAd1TceatTTKwX8pCXQm5X",
+            .url = "git+https://github.com/xit-vcs/xitui#ce744800cc036a4c2cb918b16dd8bf95e4fac466",
+            .hash = "xitui-0.0.0--YPVyNviAwA0MN0s-vTnXHLK1Hp6LaIRxZwIlLCtZvAa",
         },
     },
     .paths = .{
