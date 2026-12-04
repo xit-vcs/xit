@@ -971,11 +971,15 @@ fn testPush(
         _ = try commitServer(&server_repo, io, allocator, .{ .files = &.{.{ .path = "hello.txt", .content = "hello, world from the server!" }} }, .{ .message = "new commit from the server" });
     }
 
-    // make another commit
+    // make another commit, with a file long enough that a xit server stores
+    // it in a segment
     const commit2 = blk: {
+        var goodbye: [200_000]u8 = undefined;
+        var prng = std.Random.DefaultPrng.init(0);
+        prng.random().bytes(&goodbye);
         const goodbye_txt = try client_repo.core.work_dir.createFile(io, "goodbye.txt", .{ .truncate = true });
         defer goodbye_txt.close(io);
-        try goodbye_txt.writeStreamingAll(io, "goodbye, world!");
+        try goodbye_txt.writeStreamingAll(io, &goodbye);
         try client_repo.add(io, allocator, &.{"goodbye.txt"});
         break :blk try client_repo.commit(io, allocator, .{ .message = "goodbye" });
     };
@@ -1042,6 +1046,7 @@ fn testPush(
 
         // save the server's current master ref
         const oid_before_denied_push = (try server_repo.readRef(io, .{ .kind = .head, .name = "master" })).?;
+        const db_size_before_denied_push = if (server_repo_kind == .xit) try server_repo.core.db_file.length(io) else 0;
 
         // force push should be rejected by server due to denyNonFastForwards
         try std.testing.expectError(error.RemoteRejectedRef, client_repo.push(
@@ -1060,6 +1065,13 @@ fn testPush(
         {
             const oid_master = (try server_repo.readRef(io, .{ .kind = .head, .name = "master" })).?;
             try std.testing.expectEqualStrings(&oid_before_denied_push, &oid_master);
+        }
+
+        // a xit server gives back what the denied push's pack stored, in the
+        // database and in the segments
+        if (server_repo_kind == .xit) {
+            try std.testing.expectEqual(db_size_before_denied_push, try server_repo.core.db_file.length(io));
+            try std.testing.expectError(error.FileNotFound, server_repo.core.repo_dir.access(io, "segments/0", .{}));
         }
 
         // remove denyNonFastForwards from server
@@ -1083,6 +1095,7 @@ fn testPush(
     {
         const oid_master = (try server_repo.readRef(io, .{ .kind = .head, .name = "master" })).?;
         try std.testing.expectEqualStrings(&commit2, &oid_master);
+        if (server_repo_kind == .xit) try server_repo.core.repo_dir.access(io, "segments/0", .{});
     }
 
     // remove the remote tag
