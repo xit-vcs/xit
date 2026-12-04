@@ -84,12 +84,14 @@
 //! writeChunks, or once at the end of a bulk write that defers it.
 //!
 //! how objects are read: the kind and size come from the key and from either the
-//! inline head or the last end offset, so reading a header touches no chunk. the
-//! first read of content loads the entries, then the chunk covering the
-//! position is looked up in the map and its record is read at once, since its
-//! payload is never longer than the chunk, and decompressed into a one-chunk
-//! cache, checking its size and that it is the chunk the entry names. later
-//! reads within that chunk, the common case, read nothing.
+//! inline head or the last end offset, so reading a header touches no chunk. a
+//! read of content finds the entry of the chunk covering the position by a
+//! binary search of the stored entries, which are read where they are, so a
+//! reader's memory doesn't grow with the object. the chunk is looked up in the
+//! map and its record is read at once, since its payload is never longer than
+//! the chunk, and decompressed into a one-chunk cache, checking its size and
+//! that it is the chunk the entry names. later reads within that chunk, the
+//! common case, read nothing.
 
 const std = @import("std");
 const hash = @import("./hash.zig");
@@ -819,10 +821,8 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
         record_buffer: []u8,
         cache_start: u64,
         cache_end: u64,
-        // a multi-chunk object's entries, loaded on the first read. they are
-        // tiny compared to the object (one per chunk, and chunks are thousands
-        // of bytes). the map that locates their chunks is opened then too.
-        entries: []const u8,
+        // the map that locates a multi-chunk object's chunks, opened on the
+        // first read
         chunk_map: ?rp.Repo(.xit, repo_opts).DB.CountedHashMap(.read_only),
 
         const Content = union(enum) {
@@ -886,7 +886,6 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
                 .record_buffer = &.{},
                 .cache_start = 0,
                 .cache_end = 0,
-                .entries = &.{},
                 .chunk_map = null,
             };
         }
@@ -894,7 +893,6 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
         pub fn deinit(self: *ChunkObjectReader(repo_opts), _: std.Io, allocator: std.mem.Allocator) void {
             allocator.free(self.chunk_cache);
             allocator.free(self.record_buffer);
-            allocator.free(self.entries);
         }
 
         pub fn read(self: *ChunkObjectReader(repo_opts), buf: []u8) !usize {
@@ -951,28 +949,32 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
                             self.chunk_map = map;
                             break :opened map;
                         };
-                        if (self.entries.len == 0) self.entries = try self.content_cursor.readBytesAlloc(self.allocator, null);
-                        const entries = self.entries;
 
-                        // binary search for the first chunk whose end offset is greater than the position
+                        // binary search the stored entries for the first chunk whose end offset is greater than the position
                         const end_offset_at = segment_entry_size - @sizeOf(u64);
-                        const count = entries.len / segment_entry_size;
-                        var left: usize = 0;
-                        var right: usize = count;
+                        var entry_buffer: [@sizeOf(u64) + segment_entry_size]u8 = undefined;
+                        var entries = try self.content_cursor.reader(&entry_buffer);
+                        var left: u64 = 0;
+                        var right: u64 = entries.size / segment_entry_size;
                         while (left < right) {
                             const mid = left + ((right - left) / 2);
-                            if (self.position < std.mem.readInt(u64, entries[mid * segment_entry_size + end_offset_at ..][0..@sizeOf(u64)], .big)) right = mid else left = mid + 1;
+                            try entries.seekTo(mid * segment_entry_size + end_offset_at);
+                            if (self.position < try entries.interface.takeInt(u64, .big)) right = mid else left = mid + 1;
                         }
 
                         // entries come from the database, so a damaged one must be
                         // an error, not a panic. the last end offset is the object
                         // size, which the position is below, so whatever they hold,
                         // the search lands on a chunk whose start is at or before
-                        // the position and whose end is past it.
-                        const entry = entries[left * segment_entry_size ..][0..segment_entry_size];
+                        // the position and whose end is past it. that start is the
+                        // end offset in front of its entry.
+                        const start_len: usize = if (left == 0) 0 else @sizeOf(u64);
+                        try entries.seekTo(left * segment_entry_size - start_len);
+                        const start_and_entry = try entries.interface.take(start_len + segment_entry_size);
+                        const entry = start_and_entry[start_len..];
                         const chunk_hash = entry[0..end_offset_at];
-                        const chunk_start = if (left == 0) 0 else std.mem.readInt(u64, entries[left * segment_entry_size - @sizeOf(u64) ..][0..@sizeOf(u64)], .big);
-                        const chunk_end = std.mem.readInt(u64, entry[end_offset_at..], .big);
+                        const chunk_start = if (left == 0) 0 else std.mem.readInt(u64, start_and_entry[0..@sizeOf(u64)], .big);
+                        const chunk_end = std.mem.readInt(u64, entry[end_offset_at..][0..@sizeOf(u64)], .big);
                         if (chunk_end > self.header.size or chunk_end - chunk_start > max_chunk_size) return error.WrongChunkSize;
                         const chunk_size: usize = @intCast(chunk_end - chunk_start);
 
