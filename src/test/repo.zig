@@ -257,7 +257,7 @@ fn testCommitStats(comptime opts: rp.RepoOpts(.xit)) !void {
     try addFile(.xit, opts, &repo, io, allocator, "large", repeat("line\n", 4096));
     try addFile(.xit, opts, &repo, io, allocator, "binary", "\xffbinary");
     const cases = [_]struct { content: ?[]const u8, stats: patch.CommitStats }{
-        .{ .content = "a\nb\n", .stats = .{ .first_parent_depth = 1, .lines_added = 4100, .bytes_added = 20495, .files_added = 4 } },
+        .{ .content = "a\nb\n", .stats = .{ .first_parent_depth = 1, .lines_added = 4100, .bytes_added = 20495, .files_added = 4, .tree_bytes = 20495, .tree_files = 4 } },
         .{ .content = "a\nB\n", .stats = .{ .lines_changed = 1, .files_changed = 1 } },
         .{ .content = "a\nB\nC\n", .stats = .{ .lines_added = 1, .bytes_added = 2, .files_changed = 1 } },
         .{ .content = "a\n", .stats = .{ .lines_removed = 2, .bytes_removed = 4, .files_changed = 1 } },
@@ -285,6 +285,8 @@ fn testCommitStats(comptime opts: rp.RepoOpts(.xit)) !void {
     };
     var root_oid: [hash.hexLen(opts.hash)]u8 = undefined;
     var last_oid: [hash.hexLen(opts.hash)]u8 = undefined;
+    // the tree's totals follow from each commit's changes.
+    var tree: patch.CommitStats = .{};
     for (cases, 0..) |case, i| {
         errdefer std.debug.print("commit stats: {s}, case {d}\n", .{ @tagName(opts.hash), i });
         if (case.content) |content| {
@@ -300,18 +302,23 @@ fn testCommitStats(comptime opts: rp.RepoOpts(.xit)) !void {
         try repo.patchAll(io, allocator, null);
         var expected = case.stats;
         expected.first_parent_depth = i + 1;
+        tree.tree_bytes = tree.tree_bytes + case.stats.bytes_added - case.stats.bytes_removed;
+        tree.tree_files = tree.tree_files + case.stats.files_added - case.stats.files_removed;
+        expected.tree_bytes = tree.tree_bytes;
+        expected.tree_files = tree.tree_files;
         try std.testing.expectEqualDeep(expected, (try repo.commitStats(io, failing.allocator(), .{ .oid = &last_oid })).?);
     }
 
     last_oid = try repo.commit(io, allocator, .{ .message = "empty", .allow_empty = true });
     try repo.patchAll(io, allocator, null);
-    try std.testing.expectEqualDeep(patch.CommitStats{ .first_parent_depth = cases.len + 1 }, (try repo.commitStats(io, allocator, .{ .oid = &last_oid })).?);
+    // three other files plus "hello\n".
+    try std.testing.expectEqualDeep(patch.CommitStats{ .first_parent_depth = cases.len + 1, .tree_bytes = 20497, .tree_files = 4 }, (try repo.commitStats(io, allocator, .{ .oid = &last_oid })).?);
 
     // use the first parent of a merge, retaining growth and shrinkage separately.
     try addFile(.xit, opts, &repo, io, allocator, "copy", "a\n");
     const merge_oid = try repo.commit(io, allocator, .{ .message = "merge", .parent_oids = &.{ root_oid, last_oid } });
     try repo.patchAll(io, allocator, null);
-    const expected = patch.CommitStats{ .first_parent_depth = 2, .lines_changed = 1, .lines_removed = 2, .bytes_added = 2, .bytes_removed = 2, .files_changed = 2 };
+    const expected = patch.CommitStats{ .first_parent_depth = 2, .lines_changed = 1, .lines_removed = 2, .bytes_added = 2, .bytes_removed = 2, .files_changed = 2, .tree_bytes = 20495, .tree_files = 4 };
     const tag_oid = try repo.addTag(io, allocator, .{ .name = "stats", .message = "stats" });
     for ([_]rf.RefOrOid(opts.hash){ .{ .oid = &merge_oid }, .{ .ref = .{ .kind = .head, .name = "master" } }, .{ .ref = .{ .kind = .tag, .name = "stats" } }, .{ .oid = &tag_oid } }) |target| {
         try std.testing.expectEqualDeep(expected, (try repo.commitStats(io, allocator, target)).?);
@@ -824,7 +831,7 @@ fn testMergeConflictMode(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp
             try repo.patchAll(io, allocator, null);
             const moment = try repo.core.latestMoment();
             const snapshots = try rp.Repo(.xit, repo_opts).DB.CountedHashMap(.read_only).init((try moment.getCursor(hash.hashInt(repo_opts.hash, "commit-id->snapshot"))).?);
-            try std.testing.expectEqualDeep(patch.CommitStats{ .first_parent_depth = 2, .files_changed = 1 }, (try repo.commitStats(io, allocator, .{ .oid = &mode_oid })).?);
+            try std.testing.expectEqualDeep(patch.CommitStats{ .first_parent_depth = 2, .files_changed = 1, .tree_bytes = 9, .tree_files = 1 }, (try repo.commitStats(io, allocator, .{ .oid = &mode_oid })).?);
             const before = (try snapshots.getCursor(try hash.hexToInt(repo_opts.hash, &oids[0]))).?;
             const after = (try snapshots.getCursor(try hash.hexToInt(repo_opts.hash, &mode_oid))).?;
             for ([_]patch.FileField{ .patch, .oid, .edit_set, .edit_list, .lines }) |field| {

@@ -33,9 +33,9 @@
 //!   empty. a move is a deleted path and an added path that alone share a blob
 //!   within the commit. the added path starts as a copy of the deleted path's
 //!   parent entry, so its lines keep their commits and need no patch.
-//! commit-id->stats stores nine u64s: first-parent depth, lines added/changed/removed,
-//! bytes added/removed, then files added/changed/removed. paired removals and
-//! insertions within each edit count only as changed lines. bytes sum per-file
+//! commit-id->stats stores eleven u64s: first-parent depth, lines added/changed/removed,
+//! bytes added/removed, files added/changed/removed, tree bytes, tree files. paired
+//! removals and insertions within each edit count only as changed lines. bytes sum per-file
 //! growth/shrinkage and exclude submodules. file counts include binary and
 //! mode-only changes; line counts exclude binary changes and the final empty entry.
 //! a move counts as a delete and an add.
@@ -118,6 +118,7 @@ pub fn writeAndApplyPatches(
     var snapshot_cursor = try commit_id_to_snapshot.putCursor(commit_id_int);
 
     var stats: CommitStats = .{ .first_parent_depth = 1 };
+    var parent_stats: CommitStats = .{};
     // the parent's snapshot, which a move copies its source entry from
     var parent_snapshot: ?DB.HashMap(.read_only) = null;
     // if there is a parent commit, inherit its snapshot and increment its depth
@@ -131,7 +132,7 @@ pub fn writeAndApplyPatches(
         } else {
             return error.ParentCommitSnapshotNotFound;
         }
-        const parent_stats = (try readCommitStats(repo_opts, state.readOnly().extra.moment, parent_commit_oid)) orelse return error.CommitStatsNotFound;
+        parent_stats = (try readCommitStats(repo_opts, state.readOnly().extra.moment, parent_commit_oid)) orelse return error.CommitStatsNotFound;
         stats.first_parent_depth = std.math.add(u64, parent_stats.first_parent_depth, 1) catch return error.CommitDepthOverflow;
     }
 
@@ -411,6 +412,9 @@ pub fn writeAndApplyPatches(
         try fields.put(@backingInt(FileField.oid), .{ .bytes = &line_iter_pair.b.oid });
     }
 
+    stats.tree_bytes = parent_stats.tree_bytes +| stats.bytes_added -| stats.bytes_removed;
+    stats.tree_files = parent_stats.tree_files + stats.files_added - stats.files_removed;
+
     // save even zero totals, so an indexed commit differs from a missing summary.
     var stats_bytes: [CommitStats.byte_len]u8 = undefined;
     inline for (@typeInfo(CommitStats).@"struct".field_names, 0..) |field_name, i| {
@@ -433,6 +437,9 @@ pub const CommitStats = struct {
     files_added: u64 = 0,
     files_changed: u64 = 0,
     files_removed: u64 = 0,
+    // the commit's whole tree, counted as the changes are
+    tree_bytes: u64 = 0,
+    tree_files: u64 = 0,
 
     const byte_len = @typeInfo(@This()).@"struct".field_names.len * @sizeOf(u64);
 };
@@ -546,6 +553,80 @@ pub fn removePatches(
 ) !void {
     for ([_][]const u8{ "commit-id->snapshot", COMMIT_ID_TO_STATS_KEY, "patch-id->edit-list", "edit-id->edit" }) |key| {
         _ = try state.extra.moment.remove(hash.hashInt(repo_opts.hash, key));
+    }
+}
+
+// TRANSITIONAL: a record written before the tree totals holds nine u64s. this
+// gives each one its totals from its first parent's, as a new commit gets them.
+// remove once every repo has been through a gc.
+pub fn upgradeCommitStats(
+    comptime repo_opts: rp.RepoOpts(.xit),
+    state: rp.Repo(.xit, repo_opts).State(.read_write),
+    io: std.Io,
+    allocator: std.mem.Allocator,
+) !void {
+    const DB = rp.Repo(.xit, repo_opts).DB;
+    const Id = hash.HashInt(repo_opts.hash);
+    const field_names = @typeInfo(CommitStats).@"struct".field_names;
+    const old_len = CommitStats.byte_len - 2 * @sizeOf(u64);
+    const map_key = hash.hashInt(repo_opts.hash, COMMIT_ID_TO_STATS_KEY);
+    const old_cursor = (try state.extra.moment.getCursor(map_key)) orelse return;
+
+    // collected first, so the map isn't written to while it is iterated
+    var old_ids: std.ArrayList(Id) = .empty;
+    defer old_ids.deinit(allocator);
+    {
+        var iter = try (try DB.CountedHashMap(.read_only).init(old_cursor)).iterator();
+        while (try iter.next()) |*entry_cursor| {
+            const kv_pair = try entry_cursor.readKeyValuePair();
+            var bytes: [CommitStats.byte_len]u8 = undefined;
+            if ((try kv_pair.value_cursor.readBytes(&bytes)).len == old_len) try old_ids.append(allocator, kv_pair.hash);
+        }
+    }
+    if (old_ids.items.len == 0) return;
+
+    const summaries = try DB.CountedHashMap(.read_write).init(try state.extra.moment.putCursor(map_key));
+    var chain: std.ArrayList(Id) = .empty;
+    defer chain.deinit(allocator);
+    for (old_ids.items) |old_id| {
+        // up the first parents to an upgraded record or a root
+        var tree_bytes: u64 = 0;
+        var tree_files: u64 = 0;
+        var id = old_id;
+        while (true) {
+            const cursor = (try summaries.getCursor(id)) orelse return error.CommitStatsNotFound;
+            var bytes: [CommitStats.byte_len]u8 = undefined;
+            const record = try cursor.readBytes(&bytes);
+            if (record.len == bytes.len) {
+                tree_bytes = std.mem.readInt(u64, bytes[old_len..][0..8], .big);
+                tree_files = std.mem.readInt(u64, bytes[old_len + 8 ..][0..8], .big);
+                break;
+            }
+            if (record.len != old_len) return error.InvalidCommitStats;
+            try chain.append(allocator, id);
+
+            const oid = std.fmt.bytesToHex(hash.intToBytes(Id, id), .lower);
+            var commit_object = try obj.Object(.xit, repo_opts).init(state.readOnly(), io, allocator, &oid);
+            defer commit_object.deinit();
+            const parent_oid = commit_object.content.commit.metadata.firstParent() orelse break;
+            id = try hash.hexToInt(repo_opts.hash, parent_oid);
+        }
+
+        // back down, each from the one above it
+        while (chain.pop()) |chain_id| {
+            const cursor = (try summaries.getCursor(chain_id)) orelse return error.CommitStatsNotFound;
+            var bytes: [CommitStats.byte_len]u8 = undefined;
+            _ = try cursor.readBytes(&bytes);
+            var stats: CommitStats = .{};
+            inline for (field_names[0 .. old_len / @sizeOf(u64)], 0..) |field_name, i| {
+                @field(stats, field_name) = std.mem.readInt(u64, bytes[i * 8 ..][0..8], .big);
+            }
+            tree_bytes = tree_bytes +| stats.bytes_added -| stats.bytes_removed;
+            tree_files = tree_files + stats.files_added - stats.files_removed;
+            std.mem.writeInt(u64, bytes[old_len..][0..8], tree_bytes, .big);
+            std.mem.writeInt(u64, bytes[old_len + 8 ..][0..8], tree_files, .big);
+            try summaries.put(chain_id, .{ .bytes = &bytes });
+        }
     }
 }
 

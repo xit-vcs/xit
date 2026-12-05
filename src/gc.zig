@@ -334,6 +334,8 @@ fn pruneWithSets(
     // loaded for live commits or seeded from a live commit's parent.
     try pruneOidMap(repo_opts, state, io, live_oids, "commit-id->snapshot", progress_ctx_maybe);
     try pruneOidMap(repo_opts, state, io, live_oids, patch.COMMIT_ID_TO_STATS_KEY, progress_ctx_maybe);
+    // TRANSITIONAL: the stats that are left gain their tree totals
+    try patch.upgradeCommitStats(repo_opts, state, io, allocator);
 
     // a dead object's chunk loses its entry unless a live object names it
     // too. the live objects are only gone over once every dead one has been,

@@ -341,7 +341,7 @@ test "gc with patches" {
         }
         const summaries = try rp.Repo(.xit, repo_opts).DB.CountedHashMap(.read_only).init((try moment.getCursor(hash.hashInt(repo_opts.hash, patch.COMMIT_ID_TO_STATS_KEY))).?);
         try std.testing.expectEqual(roots.len > 0, try summaries.getCursor(try hash.hexToInt(repo_opts.hash, &trash_oid)) != null);
-        try std.testing.expectEqualDeep(patch.CommitStats{ .first_parent_depth = 2, .lines_added = 1, .lines_changed = 1, .bytes_added = 2, .files_changed = 1 }, (try repo.commitStats(io, allocator, .{ .oid = &keep_oid })).?);
+        try std.testing.expectEqualDeep(patch.CommitStats{ .first_parent_depth = 2, .lines_added = 1, .lines_changed = 1, .bytes_added = 2, .files_changed = 1, .tree_bytes = 521, .tree_files = 1 }, (try repo.commitStats(io, allocator, .{ .oid = &keep_oid })).?);
     }
 
     // create an insertion from the surviving gaps, then merge after gc
