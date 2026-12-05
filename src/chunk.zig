@@ -821,6 +821,9 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
         record_buffer: []u8,
         cache_start: u64,
         cache_end: u64,
+        // the segment entry of the chunk that starts at cache_end, which a
+        // read running on from the cached chunk loads without a search
+        next_entry: u64,
         // the map that locates a multi-chunk object's chunks, opened on the
         // first read
         chunk_map: ?rp.Repo(.xit, repo_opts).DB.CountedHashMap(.read_only),
@@ -886,6 +889,7 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
                 .record_buffer = &.{},
                 .cache_start = 0,
                 .cache_end = 0,
+                .next_entry = 0,
                 .chunk_map = null,
             };
         }
@@ -950,24 +954,29 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
                             break :opened map;
                         };
 
-                        // binary search the stored entries for the first chunk whose end offset is greater than the position
                         const end_offset_at = segment_entry_size - @sizeOf(u64);
                         var entry_buffer: [@sizeOf(u64) + segment_entry_size]u8 = undefined;
                         var entries = try self.content_cursor.reader(&entry_buffer);
-                        var left: u64 = 0;
-                        var right: u64 = entries.size / segment_entry_size;
-                        while (left < right) {
-                            const mid = left + ((right - left) / 2);
-                            try entries.seekTo(mid * segment_entry_size + end_offset_at);
-                            if (self.position < try entries.interface.takeInt(u64, .big)) right = mid else left = mid + 1;
+                        var left: u64 = self.next_entry;
+                        // only a seek searches. binary search the stored entries for
+                        // the first chunk whose end offset is greater than the position
+                        if (self.position != self.cache_end) {
+                            left = 0;
+                            var right: u64 = entries.size / segment_entry_size;
+                            while (left < right) {
+                                const mid = left + ((right - left) / 2);
+                                try entries.seekTo(mid * segment_entry_size + end_offset_at);
+                                if (self.position < try entries.interface.takeInt(u64, .big)) right = mid else left = mid + 1;
+                            }
                         }
 
                         // entries come from the database, so a damaged one must be
                         // an error, not a panic. the last end offset is the object
                         // size, which the position is below, so whatever they hold,
                         // the search lands on a chunk whose start is at or before
-                        // the position and whose end is past it. that start is the
-                        // end offset in front of its entry.
+                        // the position and whose end is past it, and a read running
+                        // on has an entry after the cached one. a chunk's start is
+                        // the end offset in front of its entry.
                         const start_len: usize = if (left == 0) 0 else @sizeOf(u64);
                         try entries.seekTo(left * segment_entry_size - start_len);
                         const start_and_entry = try entries.interface.take(start_len + segment_entry_size);
@@ -975,7 +984,7 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
                         const chunk_hash = entry[0..end_offset_at];
                         const chunk_start = if (left == 0) 0 else std.mem.readInt(u64, start_and_entry[0..@sizeOf(u64)], .big);
                         const chunk_end = std.mem.readInt(u64, entry[end_offset_at..][0..@sizeOf(u64)], .big);
-                        if (chunk_end > self.header.size or chunk_end - chunk_start > max_chunk_size) return error.WrongChunkSize;
+                        if (chunk_end < chunk_start or chunk_end > self.header.size or chunk_end - chunk_start > max_chunk_size) return error.WrongChunkSize;
                         const chunk_size: usize = @intCast(chunk_end - chunk_start);
 
                         const location_cursor = (try chunk_map.getCursor(hash.bytesToInt(repo_opts.hash, chunk_hash[0..comptime hash.byteLen(repo_opts.hash)]))) orelse return error.ChunkNotFound;
@@ -998,6 +1007,7 @@ pub fn ChunkObjectReader(comptime repo_opts: rp.RepoOpts(.xit)) type {
 
                         self.cache_start = chunk_start;
                         self.cache_end = chunk_end;
+                        self.next_entry = left + 1;
                     },
                 }
                 if (self.position < self.cache_start or self.position >= self.cache_end) return error.WrongChunkSize;
