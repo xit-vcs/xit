@@ -5,6 +5,10 @@ const fs = @import("./fs.zig");
 const rp = @import("./repo.zig");
 const obj = @import("./object.zig");
 
+// deeper trees are rejected rather than walked, since each level is a
+// stack frame. git's core.maxTreeDepth allows 2048 on windows.
+pub const max_tree_depth = 2048;
+
 pub fn TreeEntry(comptime hash_kind: hash.HashKind) type {
     return struct {
         oid: [hash.byteLen(hash_kind)]u8,
@@ -46,9 +50,6 @@ pub fn TreeDiff(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOpts
             self.arena.deinit();
         }
 
-        // deeper trees are rejected rather than walked, since each level is a
-        // stack frame. git's core.maxTreeDepth allows 2048 on windows.
-        const max_tree_depth = 2048;
         // how many tags a top-level id may pass through on the way to its tree
         const max_tag_depth = 16;
 
