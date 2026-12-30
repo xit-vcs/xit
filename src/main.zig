@@ -795,7 +795,8 @@ fn runCommand(
                 .query_string = environ_map.get("QUERY_STRING") orelse "",
                 .content_type = environ_map.get("CONTENT_TYPE") orelse "",
                 .content_encoding = environ_map.get("HTTP_CONTENT_ENCODING") orelse "",
-                .has_remote_user = environ_map.get("REMOTE_USER") != null,
+                // a cgi server may set this to an empty string for an anonymous request
+                .has_remote_user = if (environ_map.get("REMOTE_USER")) |user| user.len > 0 else false,
                 // a cgi server passes the Git-Protocol header as HTTP_GIT_PROTOCOL
                 .protocol_version = server_common.parseProtocolVersion(environ_map.get("GIT_PROTOCOL") orelse environ_map.get("HTTP_GIT_PROTOCOL")),
             }, null);
