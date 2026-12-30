@@ -3,6 +3,7 @@ const hash = @import("./hash.zig");
 const rp = @import("./repo.zig");
 const obj = @import("./object.zig");
 const fs = @import("./fs.zig");
+const pkt = @import("./net/server/pkt.zig");
 
 pub const PackReader = union(enum) {
     file: struct {
@@ -1596,6 +1597,8 @@ pub fn PackWriter(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOp
             // in a shallow fetch, the commits whose parents the client doesn't have
             shallows: ?*const std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
             progress_ctx_maybe: ?repo_opts.ProgressCtx,
+            // set when a client is waiting for the pack
+            keepalive_maybe: ?*pkt.Keepalive,
         ) !?PackWriter(repo_kind, repo_opts) {
             var self = PackWriter(repo_kind, repo_opts){
                 .allocator = allocator,
@@ -1624,6 +1627,7 @@ pub fn PackWriter(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOp
                 excludes: []const [hash.hexLen(repo_opts.hash)]u8,
                 shallows: ?*const std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
                 progress_ctx_maybe: ?repo_opts.ProgressCtx,
+                keepalive_maybe: ?*pkt.Keepalive,
 
                 pub fn run(ctx: @This(), cursor: *TempDB.Cursor(.read_write)) !void {
                     const pack_writer = ctx.pack_writer;
@@ -1651,6 +1655,7 @@ pub fn PackWriter(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOp
                     while (try obj_iter.next(pack_writer.allocator)) |object| {
                         defer object.deinit();
                         try reportProgress(pack_writer.io, ctx.progress_ctx_maybe, .{ .complete_one = .enumerating_object });
+                        if (ctx.keepalive_maybe) |keepalive| try keepalive.tick(pack_writer.io);
                         const kind: obj.ObjectKind = object.content;
                         var key: [entry_key_len]u8 = undefined;
                         key[0] = @backingInt(kind);
@@ -1664,7 +1669,7 @@ pub fn PackWriter(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOp
 
                     pack_writer.entries = entry_set.readOnly();
                     pack_writer.entry_count = try entry_set.count();
-                    try pack_writer.findDeltas(delta_map, ctx.progress_ctx_maybe);
+                    try pack_writer.findDeltas(delta_map, ctx.progress_ctx_maybe, ctx.keepalive_maybe);
                 }
             };
             try self.temp.db.runContext(Ctx{
@@ -1673,6 +1678,7 @@ pub fn PackWriter(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOp
                 .excludes = excludes,
                 .shallows = shallows,
                 .progress_ctx_maybe = progress_ctx_maybe,
+                .keepalive_maybe = keepalive_maybe,
             });
 
             if (self.entry_count == 0) {
@@ -1737,7 +1743,7 @@ pub fn PackWriter(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOp
 
         // slide a window over the sorted entries, trying to represent each
         // one as a delta against a nearby earlier entry
-        fn findDeltas(self: *PackWriter(repo_kind, repo_opts), delta_map: TempDB.HashMap(.read_write), progress_ctx_maybe: ?repo_opts.ProgressCtx) !void {
+        fn findDeltas(self: *PackWriter(repo_kind, repo_opts), delta_map: TempDB.HashMap(.read_write), progress_ctx_maybe: ?repo_opts.ProgressCtx, keepalive_maybe: ?*pkt.Keepalive) !void {
             const window_size = repo_opts.delta_window_size;
             if (window_size == 0 or self.entry_count < 2) return;
 
@@ -1765,6 +1771,7 @@ pub fn PackWriter(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOp
 
             for (0..self.entry_count) |i| {
                 try reportProgress(self.io, progress_ctx_maybe, .{ .complete_one = .compressing_object });
+                if (keepalive_maybe) |keepalive| try keepalive.tick(self.io);
                 const entry = try self.getEntry(i);
                 if (entry.size == 0 or entry.size > repo_opts.delta_big_file_threshold) continue;
 

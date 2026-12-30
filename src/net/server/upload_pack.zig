@@ -234,7 +234,8 @@ fn writePack(
     shallow_oids: *const std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void),
     progress_ctx_maybe: ?repo_opts.ProgressCtx,
 ) !void {
-    var pack_writer_maybe = try pack.PackWriter(repo_kind, repo_opts).init(allocator, state, io, want_obj.items, have_obj.items, shallow_oids, progress_ctx_maybe);
+    var keepalive = pkt.Keepalive.init(io, writer);
+    var pack_writer_maybe = try pack.PackWriter(repo_kind, repo_opts).init(allocator, state, io, want_obj.items, have_obj.items, shallow_oids, progress_ctx_maybe, &keepalive);
     if (pack_writer_maybe) |*pack_writer| {
         defer pack_writer.deinit();
 

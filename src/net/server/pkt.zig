@@ -71,6 +71,26 @@ pub fn sendSideband(writer: *std.Io.Writer, band: u8, data: []const u8) std.Io.W
     }
 }
 
+// while a pack is being built nothing is sent, so an empty data packet now and
+// then stops the client from timing out, and fails if it has disconnected
+pub const Keepalive = struct {
+    writer: *std.Io.Writer,
+    last: std.Io.Timestamp,
+
+    const interval_seconds = 5;
+
+    pub fn init(io: std.Io, writer: *std.Io.Writer) Keepalive {
+        return .{ .writer = writer, .last = .now(io, .awake) };
+    }
+
+    pub fn tick(self: *Keepalive, io: std.Io) std.Io.Writer.Error!void {
+        if (self.last.untilNow(io, .awake).toSeconds() < interval_seconds) return;
+        try writePktLineSB(self.writer, 1, "");
+        try self.writer.flush();
+        self.last = .now(io, .awake);
+    }
+};
+
 pub fn bufPktLineFmt(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
     var tmp: [LARGE_PACKET_DATA_MAX]u8 = undefined;
     var fixed: std.Io.Writer = .fixed(&tmp);
