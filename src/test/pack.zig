@@ -362,6 +362,74 @@ test "iterate pack from stream" {
     try obj.copyFromPackIterator(.git, repo_opts, .{ .core = &r.core, .extra = .{} }, io, allocator, &pack_iter, null, false);
 }
 
+test "pack stops at history the other side has" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const repo_opts = rp.RepoOpts(.xit){ .is_test = true };
+
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const temp_path = try temp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(temp_path);
+    const work_path = try std.Io.Dir.path.join(allocator, &.{ temp_path, "repo" });
+    defer allocator.free(work_path);
+
+    var repo = try rp.Repo(.xit, repo_opts).init(io, allocator, .{ .path = work_path });
+    defer repo.deinit(io, allocator);
+
+    // foo branches off from the second of five commits. every commit on master
+    // changes the same file, so its tip doesn't have the version foo has.
+    _ = try commitFile(repo_opts, &repo, io, allocator, "a.txt", "1");
+    _ = try commitFile(repo_opts, &repo, io, allocator, "a.txt", "2");
+    try repo.addBranch(io, .{ .name = "foo" });
+    const third = try commitFile(repo_opts, &repo, io, allocator, "a.txt", "3");
+    _ = try commitFile(repo_opts, &repo, io, allocator, "a.txt", "4");
+    const master = try commitFile(repo_opts, &repo, io, allocator, "a.txt", "5");
+    {
+        var result = try repo.switchDir(io, allocator, .{ .target = .{ .ref = .{ .kind = .head, .name = "foo" } } });
+        defer result.deinit();
+    }
+    const foo = try commitFile(repo_opts, &repo, io, allocator, "b.txt", "b");
+
+    var moment = try repo.core.latestMoment();
+    const state = rp.Repo(.xit, repo_opts).State(.read_only){ .core = &repo.core, .extra = .{ .moment = &moment } };
+
+    // only foo's commit, tree and blob are sent
+    {
+        var pack_writer = (try pack.PackWriter(.xit, repo_opts).init(allocator, state, io, &.{foo}, &.{master}, null, null, null)).?;
+        defer pack_writer.deinit();
+        try std.testing.expectEqual(3, pack_writer.entry_count);
+    }
+
+    // a client whose history is cut off above the branch point has none of what
+    // is below it: three commits, three trees and three blobs
+    {
+        var shallows = std.AutoHashMap([hash.hexLen(repo_opts.hash)]u8, void).init(allocator);
+        defer shallows.deinit();
+        try shallows.put(third, {});
+        var pack_writer = (try pack.PackWriter(.xit, repo_opts).init(allocator, state, io, &.{foo}, &.{master}, &shallows, null, null)).?;
+        defer pack_writer.deinit();
+        try std.testing.expectEqual(9, pack_writer.entry_count);
+    }
+}
+
+fn commitFile(
+    comptime repo_opts: rp.RepoOpts(.xit),
+    repo: *rp.Repo(.xit, repo_opts),
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    content: []const u8,
+) ![hash.hexLen(repo_opts.hash)]u8 {
+    {
+        const file = try repo.core.work_dir.createFile(io, path, .{ .truncate = true });
+        defer file.close(io);
+        try file.writeStreamingAll(io, content);
+    }
+    try repo.add(io, allocator, &.{path});
+    return try repo.commit(io, allocator, .{ .message = content });
+}
+
 test "read packed refs" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;

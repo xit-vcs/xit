@@ -1641,6 +1641,18 @@ pub fn PackWriter(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOp
                     defer obj_iter.deinit();
                     obj_iter.shallows = ctx.shallows;
 
+                    if (ctx.excludes.len > 0) {
+                        var history = HistoryWalk{
+                            .state = read_state,
+                            .io = pack_writer.io,
+                            .allocator = pack_writer.allocator,
+                            .obj_iter = &obj_iter,
+                            .wanted = try TempDB.HashSet(.read_write).init(try map.putCursor(hash.hashInt(repo_opts.hash, "wanted"))),
+                        };
+                        defer history.deinit();
+                        try history.run(ctx.includes, ctx.excludes, ctx.keepalive_maybe);
+                    }
+
                     for (ctx.excludes) |*oid| {
                         try obj_iter.exclude(oid);
                     }
@@ -1711,6 +1723,108 @@ pub fn PackWriter(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOp
             self.temp.file.close(self.io);
             self.allocator.destroy(self.temp);
         }
+
+        // excludes the commits the other side already has, as far back as the
+        // wanted commits could run into them. both histories are walked together,
+        // newest first, so the walk ends soon after they meet and not at the
+        // root. if a commit is dated before its parent, it can end too early,
+        // which only makes the pack bigger than it needs to be.
+        const HistoryWalk = struct {
+            state: rp.Repo(repo_kind, repo_opts).State(.read_only),
+            io: std.Io,
+            allocator: std.mem.Allocator,
+            // a held commit is excluded here when it is queued
+            obj_iter: *obj.ObjectIterator(repo_kind, repo_opts),
+            // every wanted commit that has been queued
+            wanted: TempDB.HashSet(.read_write),
+            queue: std.PriorityQueue(Commit, void, Commit.compare) = .empty,
+            // how many of the queued commits are wanted
+            wanted_count: usize = 0,
+
+            const Oid = [hash.hexLen(repo_opts.hash)]u8;
+
+            const Commit = struct {
+                oid: Oid,
+                tree: Oid,
+                parents: []const Oid,
+                timestamp: u64,
+                held: bool,
+
+                // at the same time, held commits go first, so a shared
+                // ancestor is excluded before the wanted side gets to it
+                fn compare(_: void, a: Commit, b: Commit) std.math.Order {
+                    if (a.timestamp != b.timestamp) return std.math.order(b.timestamp, a.timestamp);
+                    return std.math.order(@intFromBool(b.held), @intFromBool(a.held));
+                }
+            };
+
+            fn deinit(self: *HistoryWalk) void {
+                for (self.queue.items) |commit| self.allocator.free(commit.parents);
+                self.queue.deinit(self.allocator);
+            }
+
+            fn run(self: *HistoryWalk, includes: []const Oid, excludes: []const Oid, keepalive_maybe: ?*pkt.Keepalive) !void {
+                for (excludes) |oid| try self.add(oid, true);
+                for (includes) |oid| try self.add(oid, false);
+
+                while (self.wanted_count > 0) {
+                    const commit = self.queue.pop() orelse unreachable;
+                    defer self.allocator.free(commit.parents);
+                    if (keepalive_maybe) |keepalive| try keepalive.tick(self.io);
+
+                    if (!commit.held) {
+                        self.wanted_count -= 1;
+                        if (try self.obj_iter.isExcluded(&commit.oid)) {
+                            // the wanted history starts here, so what this
+                            // commit contains is what it most likely shares
+                            try self.obj_iter.exclude(&commit.tree);
+                            continue;
+                        }
+                    }
+                    for (commit.parents) |parent_oid| try self.add(parent_oid, commit.held);
+                }
+            }
+
+            fn add(self: *HistoryWalk, start_oid: Oid, held: bool) !void {
+                var oid = start_oid;
+                while (true) {
+                    if (held) {
+                        if (try self.obj_iter.isExcluded(&oid)) return;
+                        try self.obj_iter.putExcluded(&oid);
+                    } else {
+                        const key = try hash.hexToInt(repo_opts.hash, &oid);
+                        if (try self.wanted.getSlot(key) != null) return;
+                        try self.wanted.put(key, .{ .uint = 1 });
+                    }
+
+                    var object = obj.Object(repo_kind, repo_opts).init(self.state, self.io, self.allocator, &oid) catch |err| switch (err) {
+                        // a git repo that is itself shallow doesn't have every parent
+                        error.ObjectNotFound => return,
+                        else => |e| return e,
+                    };
+                    defer object.deinit();
+                    switch (object.content) {
+                        .blob, .tree => return,
+                        .tag => |tag| oid = tag.target,
+                        .commit => |commit| {
+                            // the other side doesn't have a shallow commit's parents
+                            const is_shallow = if (self.obj_iter.shallows) |shallows| shallows.contains(oid) else false;
+                            const parents = try self.allocator.dupe(Oid, if (is_shallow) &.{} else commit.metadata.parent_oids orelse &.{});
+                            errdefer self.allocator.free(parents);
+                            try self.queue.push(self.allocator, .{
+                                .oid = oid,
+                                .tree = commit.tree,
+                                .parents = parents,
+                                .timestamp = commit.metadata.timestamp,
+                                .held = held,
+                            });
+                            if (!held) self.wanted_count += 1;
+                            return;
+                        },
+                    }
+                }
+            }
+        };
 
         fn createTemp(
             state: rp.Repo(repo_kind, repo_opts).State(.read_only),
