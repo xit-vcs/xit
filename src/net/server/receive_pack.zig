@@ -255,6 +255,10 @@ pub fn run(
             }
         }
 
+        // the caller's transaction hasn't committed yet, so this must not be
+        // flushed here. it stays in the writer's buffer until the caller flushes
+        // after the commit. a caller whose writer has too small a buffer for that
+        // must set `deferred_response`.
         if (receive_pack.report_status_v2 or receive_pack.report_status) {
             var buf: std.ArrayList(u8) = .empty;
             defer buf.deinit(allocator);
