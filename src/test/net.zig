@@ -1481,6 +1481,29 @@ fn testClone(
             hello_txt.close(io);
         }
 
+        // a push from a shallow clone names its shallow commits ahead of its commands
+        if (server_repo_kind == .xit) {
+            try server_repo.addConfig(io, allocator, .{ .name = "http.receivepack", .value = "true" });
+            const receive_pack_command = try allocator.print("{s}/zig-out/bin/xit receive-pack", .{cwd_path});
+            defer allocator.free(receive_pack_command);
+
+            var process = try std.process.spawn(io, .{
+                .argv = if (is_ssh)
+                    &.{ "git", "-c", ssh_config_arg, "push", "--quiet", "--receive-pack", receive_pack_command, "origin", "HEAD:refs/heads/shallow" }
+                else
+                    &.{ "git", "push", "--quiet", "origin", "HEAD:refs/heads/shallow" },
+                .cwd = .{ .path = client_path },
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .inherit,
+            });
+            const term = try process.wait(io);
+            if (term != .exited or term.exited != 0) {
+                return error.GitCommandFailed;
+            }
+            try std.testing.expect(null != try server_repo.readRef(io, .{ .kind = .head, .name = "shallow" }));
+        }
+
         // delete client and clone again with --filter=blob:none
         try temp.dir.deleteTree(io, "client");
 

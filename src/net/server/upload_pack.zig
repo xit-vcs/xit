@@ -335,7 +335,7 @@ const UploadPack = struct {
         refname_nons: []const u8,
         oid: *const [hash.hexLen(repo_opts.hash)]u8,
     ) !void {
-        const v0_capabilities = "multi_ack thin-pack side-band side-band-64k shallow deepen-since deepen-not deepen-relative no-progress include-tag multi_ack_detailed allow-tip-sha1-in-want allow-reachable-sha1-in-want";
+        const v0_capabilities = "multi_ack thin-pack side-band-64k shallow deepen-since deepen-not deepen-relative no-progress include-tag multi_ack_detailed allow-tip-sha1-in-want allow-reachable-sha1-in-want";
 
         try our_refs.put(oid.*, {});
 
@@ -944,9 +944,8 @@ const UploadPack = struct {
             if (common.hasFeature(features, "no-done")) {
                 self.no_done = true;
             }
-            if (common.hasFeature(features, "side-band-64k") or
-                common.hasFeature(features, "side-band"))
-            {
+            // plain side-band isn't supported, since it limits packets to 1000 bytes
+            if (common.hasFeature(features, "side-band-64k")) {
                 self.use_sideband = true;
             }
             if (common.hasFeature(features, "no-progress")) {
@@ -991,6 +990,9 @@ const UploadPack = struct {
         var got_common: bool = false;
         var got_other: bool = false;
         var sent_ready: bool = false;
+        // null when unknown. finding out can walk the whole history, so an
+        // unknown have reuses the answer until there is another common commit.
+        var wants_reachable: ?bool = null;
         var line_buf: [pkt.LARGE_PACKET_MAX]u8 = undefined;
         var pending_line = first_line;
 
@@ -1040,6 +1042,7 @@ const UploadPack = struct {
                 const have_hex = have_arg[0..hex_len];
                 if (try appendIfExists(repo_kind, repo_opts, state, io, hex_len, allocator, have_hex, have_obj)) {
                     got_common = true;
+                    wants_reachable = null;
                     last_hex = have_hex.*;
                     if (self.multi_ack == .multi_ack_detailed) {
                         try pkt.writePktLineFmt(writer, "ACK {s} common\n", .{&last_hex});
@@ -1050,12 +1053,15 @@ const UploadPack = struct {
                     }
                 } else {
                     got_other = true;
-                    if (self.multi_ack != .none and try allWantsReachable(repo_kind, repo_opts, state, io, allocator, have_obj, want_obj)) {
-                        if (self.multi_ack == .multi_ack_detailed) {
-                            sent_ready = true;
-                            try pkt.writePktLineFmt(writer, "ACK {s} ready\n", .{have_hex});
-                        } else {
-                            try pkt.writePktLineFmt(writer, "ACK {s} continue\n", .{have_hex});
+                    if (self.multi_ack != .none) {
+                        if (wants_reachable == null) wants_reachable = try allWantsReachable(repo_kind, repo_opts, state, io, allocator, have_obj, want_obj);
+                        if (wants_reachable == true) {
+                            if (self.multi_ack == .multi_ack_detailed) {
+                                sent_ready = true;
+                                try pkt.writePktLineFmt(writer, "ACK {s} ready\n", .{have_hex});
+                            } else {
+                                try pkt.writePktLineFmt(writer, "ACK {s} continue\n", .{have_hex});
+                            }
                         }
                     }
                 }

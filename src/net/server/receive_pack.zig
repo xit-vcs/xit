@@ -334,16 +334,23 @@ pub fn advertiseUncreated(
 // kind it names (sha1 when it names none). null means the client sent no
 // commands, so nothing should be created.
 pub fn peekObjectFormat(reader: *std.Io.Reader) !?hash.HashKind {
-    const header = reader.peekArray(pkt.PKT_LEN_SIZE) catch |err| switch (err) {
-        error.EndOfStream => return null,
-        else => |e| return e,
-    };
-    const len = std.fmt.parseInt(usize, header, 16) catch return error.InvalidPktLineHeader;
-    if (len == 0) return null;
-    if (len < pkt.PKT_LEN_SIZE) return error.InvalidPktLineLength;
-    if (len > reader.buffer.len) return error.PktLineTooLong;
+    var start: usize = 0;
+    const line = while (true) {
+        if (start + pkt.PKT_LEN_SIZE > reader.buffer.len) return error.PktLineTooLong;
+        const header = (reader.peek(start + pkt.PKT_LEN_SIZE) catch |err| switch (err) {
+            error.EndOfStream => return null,
+            else => |e| return e,
+        })[start..];
+        const len = std.fmt.parseInt(usize, header, 16) catch return error.InvalidPktLineHeader;
+        if (len == 0) return null;
+        if (len < pkt.PKT_LEN_SIZE) return error.InvalidPktLineLength;
+        if (start + len > reader.buffer.len) return error.PktLineTooLong;
 
-    const line = (try reader.peek(len))[pkt.PKT_LEN_SIZE..];
+        const data = (try reader.peek(start + len))[start + pkt.PKT_LEN_SIZE ..];
+        // a shallow clone names its shallow commits ahead of its commands
+        if (!std.mem.startsWith(u8, data, "shallow ")) break data;
+        start += len;
+    };
     const null_pos = std.mem.findScalar(u8, line, 0) orelse return .sha1;
     const features = std.mem.trim(u8, line[null_pos + 1 ..], " \r\n");
     const format = common.getFeatureValue(features, "object-format") orelse return .sha1;
@@ -491,6 +498,11 @@ const ReceivePack = struct {
                 .delim => return error.UnexpectedDelim,
                 .response_end => return error.UnexpectedResponseEnd,
             };
+
+            // a shallow clone names its shallow commits ahead of its commands.
+            // they aren't needed, because the connectivity check refuses a
+            // push whose history is missing here.
+            if (std.mem.startsWith(u8, line, "shallow ")) continue;
 
             const null_pos = std.mem.findScalar(u8, line, 0);
             const line_data = if (null_pos) |pos| line[0..pos] else line;

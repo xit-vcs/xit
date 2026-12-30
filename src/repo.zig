@@ -1754,6 +1754,21 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                     try server_receive_pack.run(repo_kind, repo_opts, state, io, allocator, reader, writer, options, progress_ctx_maybe);
                 },
                 .xit => {
+                    // the refs are advertised before taking the lock, so a client
+                    // that is slow to answer doesn't hold up every other writer.
+                    // a push made stale in between is refused by its old oids.
+                    if (options.advertise_refs or !options.is_stateless) {
+                        var moment = try self.core.latestMoment();
+                        const state = State(.read_only){ .core = &self.core, .extra = .{ .moment = &moment } };
+                        try server_receive_pack.advertise(repo_kind, repo_opts, state, io, allocator, writer, options);
+                        if (options.advertise_refs) return;
+                        _ = reader.peekByte() catch |err| switch (err) {
+                            // a client that hung up has nothing to push
+                            error.EndOfStream => return,
+                            else => |e| return e,
+                        };
+                    }
+
                     const Ctx = struct {
                         core: *Repo(repo_kind, repo_opts).Core,
                         io: std.Io,
@@ -1778,11 +1793,13 @@ pub fn Repo(comptime repo_kind: RepoKind, comptime repo_opts: RepoOpts(repo_kind
                             var applied = server_receive_pack.AppliedRefUpdates.init(ctx.allocator);
                             defer applied.deinit();
                             var run_options = ctx.options;
+                            // the refs were advertised before the lock
+                            run_options.is_stateless = true;
                             const updates = run_options.applied_ref_updates orelse &applied;
                             run_options.applied_ref_updates = updates;
                             try server_receive_pack.run(repo_kind, repo_opts, state, ctx.io, ctx.allocator, ctx.reader, ctx.writer, run_options, ctx.progress_ctx_maybe);
-                            // a push that changed no ref, or that only advertised
-                            // them, leaves no transaction or undo entry behind
+                            // a push that changed no ref leaves no transaction or
+                            // undo entry behind
                             if (updates.items.items.len == 0) return error.CancelTransaction;
                             try un.write(repo_opts, state, std.Io.Timestamp.now(ctx.io, .real).toSeconds(), .{ .receive_pack = .{} });
                         }
