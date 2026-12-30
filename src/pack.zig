@@ -360,6 +360,8 @@ const PackObjectKind = enum(u3) {
     tag = 4,
     ofs_delta = 6,
     ref_delta = 7,
+    // a corrupt pack can have any value
+    _,
 };
 
 const PackObjectHeader = packed struct {
@@ -692,7 +694,7 @@ pub fn PackObjectReader(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.
                     cont = next_byte.extra;
                     const value: u64 = next_byte.value;
                     size |= (value << shift);
-                    shift += 7;
+                    shift = std.math.add(u6, shift, 7) catch return error.InvalidPackObject;
                 }
             }
 
@@ -735,11 +737,14 @@ pub fn PackObjectReader(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.
                                 extra: bool,
                             } = @bitCast(try reader.takeByte());
                             offset = (offset << 7) | next_byte.value;
+                            // the base must come before this object in the pack
+                            if (offset >= position) return error.InvalidPackObject;
                             if (!next_byte.extra) {
                                 break;
                             }
                             offset += 1; // "offset encoding" https://git-scm.com/docs/pack-format
                         }
+                        if (offset == 0) return error.InvalidPackObject;
                     }
 
                     const start_position = pack_reader.logicalPos();
@@ -787,6 +792,7 @@ pub fn PackObjectReader(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.
                         },
                     };
                 },
+                _ => return error.InvalidPackObject,
             }
         }
 
@@ -877,7 +883,7 @@ pub fn PackObjectReader(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.
                     cont = next_byte.extra;
                     const value: u64 = next_byte.value;
                     base_size |= (value << shift);
-                    shift += 7;
+                    shift = std.math.add(u6, shift, 7) catch return error.InvalidPackObject;
                 }
             }
 
@@ -895,7 +901,7 @@ pub fn PackObjectReader(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.
                     cont = next_byte.extra;
                     const value: u64 = next_byte.value;
                     recon_size |= (value << shift);
-                    shift += 7;
+                    shift = std.math.add(u6, shift, 7) catch return error.InvalidPackObject;
                 }
             }
 

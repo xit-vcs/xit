@@ -789,11 +789,13 @@ pub fn Object(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOpts(r
                         const entry_mode_size = try obj_rdr.interface.streamDelimiter(&entry_mode_writer, ' ');
                         obj_rdr.interface.toss(1); // skip delimiter
                         const entry_mode_str = entry_mode_buffer[0..entry_mode_size];
-                        const entry_mode: fs.Mode = @bitCast(try std.fmt.parseInt(u32, entry_mode_str, 8));
+                        const entry_mode_int = try std.fmt.parseInt(u32, entry_mode_str, 8);
+                        _ = std.enums.fromInt(fs.Mode.ObjectType, entry_mode_int >> 12) orelse return error.InvalidObject;
+                        const entry_mode: fs.Mode = @bitCast(entry_mode_int);
 
                         var entry_name_writer = std.Io.Writer.Allocating.init(arena.allocator());
                         _ = try obj_rdr.interface.streamDelimiterLimit(&entry_name_writer.writer, 0, .limited(repo_opts.max_read_size));
-                        obj_rdr.interface.toss(1); // skip delimiter
+                        try obj_rdr.interface.discardAll(1); // skip delimiter
 
                         const entry_name = entry_name_writer.written();
                         if (!validTreeEntryName(entry_name)) return error.InvalidObject;
@@ -821,7 +823,7 @@ pub fn Object(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOpts(r
                     var content_kind_writer = std.Io.Writer.Allocating.init(allocator);
                     defer content_kind_writer.deinit();
                     _ = try obj_rdr.interface.streamDelimiterLimit(&content_kind_writer.writer, ' ', .limited(repo_opts.max_read_size));
-                    obj_rdr.interface.toss(1); // skip delimiter
+                    try obj_rdr.interface.discardAll(1); // skip delimiter
                     const content_kind = content_kind_writer.written();
                     if (!std.mem.eql(u8, "tree", content_kind)) {
                         return error.InvalidObject;
@@ -845,7 +847,7 @@ pub fn Object(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOpts(r
                     while (true) {
                         var line_writer = std.Io.Writer.Allocating.init(arena.allocator());
                         _ = try obj_rdr.interface.streamDelimiterLimit(&line_writer.writer, '\n', .limited(repo_opts.max_read_size));
-                        obj_rdr.interface.toss(1); // skip delimiter
+                        try obj_rdr.interface.discardAll(1); // skip delimiter
 
                         const line = line_writer.written();
                         position += line.len + 1;
@@ -919,7 +921,7 @@ pub fn Object(comptime repo_kind: rp.RepoKind, comptime repo_opts: rp.RepoOpts(r
                     while (true) {
                         var line_writer = std.Io.Writer.Allocating.init(arena.allocator());
                         _ = try obj_rdr.interface.streamDelimiterLimit(&line_writer.writer, '\n', .limited(repo_opts.max_read_size));
-                        obj_rdr.interface.toss(1); // skip delimiter
+                        try obj_rdr.interface.discardAll(1); // skip delimiter
 
                         const line = line_writer.written();
                         position += line.len + 1;
